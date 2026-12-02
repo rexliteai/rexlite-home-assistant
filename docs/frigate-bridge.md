@@ -19,9 +19,9 @@
 | `rexlite/frigate/add` | `operationId`（UUID v4）、`name`、`host`、`main`、`sub`、帳密、`mainWidth/Height`、`subWidth/Height`、`record`、`detect`、`ptz`、`onvifPort` | 背景工作 |
 | `rexlite/frigate/job` | `jobId` | 背景工作 |
 | `rexlite/frigate/remove` | `operationId`、`camera` | 背景工作 |
-| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）；不支援的區段為 `null` |
+| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
 | `rexlite/frigate/webrtc` | `camera`、`offer`（瀏覽器 SDP，含全部 ICE candidates）、`quality`（`main`／`sub`，預設 `sub`）、`talk` | `answer`（go2rtc SDP）、`quality`、`qualities`、`talk`（攝影機接受麥克風聲音） |
-| `rexlite/frigate/camera_control` | `camera`、`op`（`move`、`stop`、`goto`、`save_preset`、`remove_preset`、`image`、`clock`、`quality`），依 op：`profile`、`quality`（width、height、fps、bitrate）、`direction`（up／down／left／right／zoom_in／zoom_out）、`speed`（0.1–1）、`seconds`（0.1–2）、`token`、`name`、`image`、`ntp`、`server` | 更新後的區段；`move`／`goto` 附一張移動後的畫面（base64 JPEG） |
+| `rexlite/frigate/camera_control` | `camera`、`op`（`move`、`stop`、`goto`、`save_preset`、`remove_preset`、`image`、`clock`、`quality`），依 op：`profile`、`quality`（width、height、fps、bitrate）、`direction`（up／down／left／right／zoom_in／zoom_out）、`speed`（0.1–1）、`seconds`（0.1–2）、`token`、`name`、`image`、`ntp`、`server` | 更新後的區段；`move`／`goto` 附一張移動後的畫面（base64 JPEG）；`quality` 另回 `liveStreams`（改名後的串流名稱，有改才回）、`restarting`（偵測尺寸跟著改，Frigate 背景重啟中） |
 | `rexlite/frigate/configure` | `operationId`、`camera`，以及至少一項：`record`、`detect`、`recordDays`、`eventDays`（0–365）、`objects`（`person`、`car`、`motorcycle`、`bicycle`、`dog`、`cat`，至少一項） | 背景工作 |
 | `rexlite/frigate/snapshot` | `camera`、`height`（120–720） | base64 JPEG |
 | `rexlite/frigate/vigi_password` | `camera` 或 `host` | `host`、`username`、`password`、`source`（activate／add／frigate）、`at`；只給管理員查看，例如登入攝影機網頁 |
@@ -85,7 +85,19 @@ Frigate 0.16 每次 ffmpeg 重開都會漏掉檔案描述元；攝影機串流�
 - 只有這一次 SDP 交換經過雲端；影像與聲音由瀏覽器直連主機的 go2rtc（點對點），找不到直連路徑時才經平台的 TURN 轉送。瀏覽器應等 ICE 收集完成再送出 offer（非 trickle）。
 - 預設子串流，雲端流量最低；`main` 為主串流。
 - 通話：呼叫攝影機的 ONVIF 語音回傳通道（RTSP backchannel）。Frigate 的 restream 都關閉 backchannel（`#backchannel=0`），通話改用 `<camera>_talk`：主機以 Frigate 設定裡的串流網址（含帳密）向 go2rtc 建立（只在主機內），回傳的 `talk` 表示 go2rtc 的 answer 是否接收音訊（攝影機支援 backchannel）。
-- `quality`（`camera_control`）：ONVIF Media v1 `SetVideoEncoderConfiguration`，送回完整設定、只改解析度／幀率／位元率，`ForcePersistence`。解析度只能選攝影機 `GetVideoEncoderConfigurationOptions` 回報的值。改子串流解析度後，Frigate 會把偵測串流縮放到原本設定的偵測尺寸。
+- `quality`（`camera_control`）：ONVIF Media v1 `SetVideoEncoderConfiguration`，送回完整設定、只改解析度／幀率／位元率，`ForcePersistence`。解析度只能選攝影機 `GetVideoEncoderConfigurationOptions` 回報的值。之後串流名稱跟著改；偵測串流改成另一種長寬比時，偵測尺寸也跟著改（見「串流名稱」）。
+
+### 串流名稱（`live.streams`）
+
+Frigate 設定的 `cameras.<camera>.live.streams`（{名稱: go2rtc 串流}）就是 Frigate 畫面與 MAX'Is App 顯示的畫質字樣：主機上的 maxis-home-local-api 把它列為每條串流的 `quality`。攝影機的畫質改了（平台、攝影機網頁或 VIGI App），名稱不會自己變；2026-12-02 瑞司智慧台北 VIGI-C540S 主串流改成 1080P，App 仍顯示加入時的 1520P。
+
+- 名稱依短邊分級，與平台畫質頁相同：≥2160 `4K`、≥1440 `2K`、≥1080 `1080P`、≥720 `720P`、≥480 `480P`、≥360 `360P`，其餘 `<短邊>P`。尺寸不明為 `主串流`／`子串流`；子串流與主串流同級時為 `子串流`，兩條不會同名。`add` 也這樣命名（0.1.67 以前為 `<高度>P`，2688×1520 → `1520P`）。
+- 何時改：`camera_control` 的 `quality` 之後，以及每次 `camera_info`（平台打開攝影機設定時），所以在攝影機網頁或 VIGI App 改的畫質也會跟上。App 重新讀取攝影機清單時顯示新名稱。
+- 改哪些：只改這台攝影機自己的 restream（`<camera>`、`<camera>_sub`）、名稱是主機取的格式（`1520P`、`2K`、`主串流`…）；自訂名稱與其他串流不動，順序不變（主串流仍在第一個，是 Frigate 與 App 的預設）。
+- 對應：restream 播的是 ONVIF `GetStreamUri` 路徑相同、且包含 restream 來源全部 query 參數的那個 profile（攝影機可能另加 `unicast=true` 等），只有一個符合才算。`camera_info` 先依 profile 順序猜（第一個主串流、第二個子串流），猜出要改名才查 `GetStreamUri` 確認；名稱都對時不多送請求。
+- 寫法：一次 `PUT /api/config/set`，以 query 參數依序先刪掉 `cameras.<camera>.live.streams`、再逐一寫回（`config_data` 只會新增或修改，改名的串流會排到最後），`requires_restart: 0`：沒有攝影機程序讀這個鍵，立即生效、不重啟 Frigate。名稱含 `.` 或是數字、或串流值會被 Frigate 當 Python 常值解析時，不改。
+- 有攝影機作業（加入、移除、設定）進行中時不改，下次 `camera_info` 再補。失敗只記 warning（`Could not rename the live streams of …`），畫質照樣已改好。
+- 偵測尺寸：Frigate 把偵測畫面縮放到 `detect.width`×`detect.height`（`add` 取偵測串流當時的尺寸）。`quality` 把偵測串流改成另一種長寬比（例如 640×480 → 640×360）、而 `detect` 仍是舊尺寸時，主機以背景 `configure` 工作寫入新尺寸並重啟 Frigate（約 1 分鐘，回 `restarting: true`），否則快照與偵測會被壓扁；平台攝影機頁會顯示這個工作。只放大縮小（長寬比差 3% 以內）或 `detect` 是手動設定的尺寸，不動。另一個攝影機作業進行中時這次不改（warning `Kept the detect size of …`）。
 
 ### 記住攝影機密碼
 

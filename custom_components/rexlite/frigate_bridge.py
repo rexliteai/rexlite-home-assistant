@@ -46,6 +46,21 @@ live through Frigate's update topics, except switching recording on: Frigate
 only gives an ffmpeg process its recording output when recording was enabled
 at start (``frigate/config/camera/camera.py``), so that one restarts Frigate.
 
+A camera's ``live.streams`` name its restreams by size ("2K", "1080P",
+"480P", the platform's 畫質 names). Frigate's UI shows these names, and so
+does the MAX'Is App: the hub's maxis-home-local-api lists them as each
+stream's ``quality``. A camera's 畫質 changes its sizes (from the platform,
+its own web page or its vendor app) but not these names, so the App kept
+showing 1520P for a stream turned to 1080P (2026-12-02). After a 畫質
+change, and whenever the platform reads a camera's settings
+(``camera_info``), the hub renames the sizes it named. No camera process reads
+``live.streams``, so the rename applies at once, without a restart, in one
+``config/set`` whose query keys apply in order: the mapping is dropped and
+written again, so the main stream stays first (Frigate's and the App's
+default). When a 畫質 change reshapes the detect stream (another aspect
+ratio), ``detect`` follows it, which needs a restart: a background
+``configure`` job, as the platform's camera page already shows.
+
 Camera credentials are written into the Frigate configuration on this hub
 (that is where Frigate needs them) and remembered in this hub's private HA
 storage (``.storage/rexlite.frigate``, owner-only), keyed by the camera's MAC:
@@ -69,6 +84,7 @@ From then on every saved list is copied to the camera in the background.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import contextlib
@@ -76,6 +92,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any
@@ -155,6 +172,19 @@ RECOVERY_BACKOFF = (1800, 3600, 7200, 14400, 28800)
 DEFAULT_RTSP_PORT = 554
 # Remembered camera passwords kept per hub (oldest go first).
 MAX_CREDENTIALS = 200
+# Live stream names the hub gives and may rename (see the module docstring):
+# sizes, and the names of a stream whose size was unknown.
+_SIZE_NAME = re.compile(r"^(?:\d{3,4}P|[248]K|主串流|子串流)$", re.IGNORECASE)
+SIZE_TIERS = (
+    (2160, "4K"),
+    (1440, "2K"),
+    (1080, "1080P"),
+    (720, "720P"),
+    (480, "480P"),
+    (360, "360P"),
+)
+# Aspect ratios this close are the same shape (2688×1520 and 1920×1080).
+ASPECT_TOLERANCE = 0.03
 
 
 def _component(name: str):
@@ -231,6 +261,25 @@ async def _send(
     return status, payload
 
 
+def _config_result(status: int, payload: Any) -> None:
+    """Raise unless ``/api/config/set`` took the change."""
+
+    if status == 200 and not (
+        isinstance(payload, dict) and payload.get("success") is False
+    ):
+        return
+    if status in (400, 422):
+        raise FrigateError(
+            "frigate_config_rejected", "Frigate 未接受這組設定，原設定已保留"
+        )
+    if status in (404, 405):
+        raise FrigateError(
+            "frigate_unsupported",
+            "此 Frigate 版本不支援遠端設定，請更新至 0.14 以上",
+        )
+    raise FrigateError("frigate_failed", f"Frigate 設定失敗（HTTP {status}）")
+
+
 class FrigateApi:
     """Frigate's internal (unauthenticated) API on this host."""
 
@@ -297,20 +346,29 @@ class FrigateApi:
             json_body=body,
             seconds=60,
         )
-        if status == 200 and not (
-            isinstance(payload, dict) and payload.get("success") is False
-        ):
-            return
-        if status in (400, 422):
-            raise FrigateError(
-                "frigate_config_rejected", "Frigate 未接受這組設定，原設定已保留"
-            )
-        if status in (404, 405):
-            raise FrigateError(
-                "frigate_unsupported",
-                "此 Frigate 版本不支援遠端設定，請更新至 0.14 以上",
-            )
-        raise FrigateError("frigate_failed", f"Frigate 設定失敗（HTTP {status}）")
+        _config_result(status, payload)
+
+    async def set_live_streams(self, camera: str, streams: dict[str, str]) -> None:
+        """Replace a camera's ``live.streams`` in one write, keeping this order.
+
+        ``config_data`` only adds and changes keys, so a renamed stream would
+        move behind the others. The query form applies its keys in order: the
+        mapping is dropped, then written again. No camera process reads it,
+        so it applies at once (``requires_restart: 0``). Callers pass what
+        ``renamed_streams`` returns: entries this form can write as they are.
+        """
+
+        prefix = f"cameras.{camera}.live.streams"
+        params = {prefix: ""}
+        params.update({f"{prefix}.{name}": value for name, value in streams.items()})
+        status, payload = await _send(
+            self.session,
+            "PUT",
+            _url(self.base_url, "/api/config/set", params),
+            json_body={"requires_restart": 0},
+            seconds=60,
+        )
+        _config_result(status, payload)
 
     async def restart(self) -> None:
         status, _payload = await _send(
@@ -588,18 +646,199 @@ def camera_config(
         config["detect"]["width"] = detect_stream["width"]
         config["detect"]["height"] = detect_stream["height"]
     if restream:
-        streams = {_stream_label(main, "主串流"): key}
+        main_name, sub_name = stream_names(main, sub)
+        streams = {main_name: key}
         if sub:
-            streams[_stream_label(sub, "子串流")] = f"{key}_sub"
+            streams[sub_name] = f"{key}_sub"
         config["live"] = {"streams": streams}
     if onvif:
         config["onvif"] = onvif
     return config
 
 
-def _stream_label(stream: dict, fallback: str) -> str:
-    height = stream.get("height")
-    return f"{height}P" if height else fallback
+# Live stream names ----------------------------------------------------------
+
+
+def size_name(width: Any, height: Any) -> str:
+    """ "4K", "2K", "1080P"… by the shorter side, like the platform's 畫質 tab."""
+
+    width, height = _int(width), _int(height)
+    if not width or not height:
+        return ""
+    short = min(width, height)
+    return next((name for floor, name in SIZE_TIERS if short >= floor), f"{short}P")
+
+
+def stream_names(main: dict | None, sub: dict | None) -> tuple[str, str]:
+    """Live stream names of a camera's main and sub stream.
+
+    A stream of unknown size is 主串流 / 子串流, and so is a sub stream in the
+    main stream's size tier: two streams never share a name.
+    """
+
+    main_name = size_name((main or {}).get("width"), (main or {}).get("height"))
+    sub_name = size_name((sub or {}).get("width"), (sub or {}).get("height"))
+    main_name = main_name or "主串流"
+    if not sub_name or sub_name == main_name:
+        sub_name = "子串流"
+    return main_name, sub_name
+
+
+def _stream_key(uri: str) -> tuple[str, frozenset[str]]:
+    """Path and query parameters of an RTSP address, case folded."""
+
+    parts = urlsplit(str(uri or "").split("#", 1)[0])
+    query = frozenset(item.lower() for item in parts.query.split("&") if item)
+    return parts.path.rstrip("/").lower(), query
+
+
+def match_restreams(
+    quality: list[dict], uris: dict[str, str], sources: dict[str, str]
+) -> dict[str, dict]:
+    """The ONVIF stream (``CameraControl.quality``) each restream plays.
+
+    ``sources`` are the camera's ``main`` / ``sub`` restream sources. A
+    restream plays the profile with the same RTSP path whose address has the
+    restream's query (ONVIF may add its own, such as ``unicast=true``).
+    Without addresses (``uris`` empty) the first profile is the main stream
+    and the second the sub stream, as cameras list them. A restream without
+    exactly one match is left out.
+    """
+
+    found: dict[str, dict] = {}
+    for index, key in enumerate(("main", "sub")):
+        if key not in sources:
+            continue
+        if uris:
+            path, query = _stream_key(sources[key])
+            matches = []
+            for stream in quality:
+                uri = uris.get(stream.get("profile") or "")
+                if uri:
+                    other_path, other_query = _stream_key(uri)
+                    if other_path == path and query <= other_query:
+                        matches.append(stream)
+        else:
+            matches = quality[index : index + 1]
+        if len(matches) == 1:
+            found[key] = matches[0]
+    return found
+
+
+def _key_safe(segment: str) -> bool:
+    """``config/set`` splits keys on dots and reads a number as a list index."""
+
+    if not segment or "." in segment:
+        return False
+    try:
+        int(segment)
+    except ValueError:
+        return True
+    return False
+
+
+def _value_safe(value: str) -> bool:
+    """``config/set``'s query form runs ``ast.literal_eval`` on comma-free values."""
+
+    if not value or "," in value:
+        return bool(value)
+    try:
+        ast.literal_eval(value)
+    except (ValueError, SyntaxError):
+        return True  # Frigate keeps it as the string it is
+    except Exception:  # noqa: BLE001 - Frigate would fail on it too
+        return False
+    return False
+
+
+def renamed_streams(
+    streams: dict, camera: str, matched: dict[str, dict]
+) -> dict[str, str] | None:
+    """``live.streams`` named after the camera's current sizes, or None.
+
+    Only the camera's own restreams, under a name the hub gives
+    (``_SIZE_NAME``) and with a known size, are renamed; other entries and the
+    order stay. None when nothing changes, two entries would share a name, or
+    ``FrigateApi.set_live_streams`` could not write an entry as it is.
+    """
+
+    sized = {
+        key: stream
+        for key, stream in matched.items()
+        if _int(stream.get("width")) and _int(stream.get("height"))
+    }
+    main_name, sub_name = stream_names(sized.get("main"), sized.get("sub"))
+    wanted = {}
+    if "main" in sized:
+        wanted[camera] = main_name
+    if "sub" in sized:
+        wanted[f"{camera}_sub"] = sub_name
+    renamed = [
+        (
+            wanted[value]
+            if value in wanted and isinstance(name, str) and _SIZE_NAME.match(name)
+            else name,
+            value,
+        )
+        for name, value in streams.items()
+    ]
+    names = [name for name, _value in renamed]
+    if not wanted or renamed == list(streams.items()) or len(set(names)) != len(names):
+        return None
+    if not _key_safe(camera) or not all(
+        isinstance(name, str)
+        and isinstance(value, str)
+        and _key_safe(name)
+        and _value_safe(value)
+        for name, value in renamed
+    ):
+        return None
+    return dict(renamed)
+
+
+def _detect_restream(current: dict, camera: str) -> str | None:
+    """``main`` / ``sub``: the restream Frigate decodes for detection."""
+
+    ffmpeg = current.get("ffmpeg") if isinstance(current.get("ffmpeg"), dict) else {}
+    for item in ffmpeg.get("inputs") or []:
+        if isinstance(item, dict) and "detect" in (item.get("roles") or []):
+            path = str(item.get("path") or "")
+            for key, name in (("main", camera), ("sub", f"{camera}_sub")):
+                if path == RESTREAM_URL.format(name=name):
+                    return key
+            return None
+    return None
+
+
+def detect_resize(
+    current: dict,
+    camera: str,
+    matched: dict[str, dict],
+    profile: str,
+    before: tuple[Any, Any],
+) -> tuple[int, int] | None:
+    """The new ``detect`` size once a 畫質 change reshaped the detect stream.
+
+    Frigate scales detect frames to ``detect.width`` × ``detect.height``; the
+    hub set them to the detect stream's size when it added the camera. After
+    the stream turns to another aspect ratio, snapshots and detection would be
+    squeezed. A size someone chose (not the stream's old size) stays, and so
+    does one for a stream that only grew or shrank (scaled, not squeezed).
+    """
+
+    detect = current.get("detect") if isinstance(current.get("detect"), dict) else {}
+    configured = (_int(detect.get("width")), _int(detect.get("height")))
+    old = (_int(before[0]), _int(before[1]))
+    stream = matched.get(_detect_restream(current, camera) or "")
+    if not stream or stream.get("profile") != profile:
+        return None
+    new = (_int(stream.get("width")), _int(stream.get("height")))
+    if not all((*configured, *old, *new)) or configured != old or new == old:
+        return None
+    ratio, was = new[0] / new[1], old[0] / old[1]
+    if abs(ratio - was) <= ASPECT_TOLERANCE * was:
+        return None
+    return new
 
 
 def _public_job(job: dict) -> dict:
@@ -1704,25 +1943,142 @@ class FrigateBridge:
 
     # Camera-side settings (ONVIF) --------------------------------------------
 
-    async def _control(self, camera: str) -> tuple[FrigateApi, CameraControl]:
+    async def _control(self, camera: str) -> tuple[FrigateApi, CameraControl, str]:
         if not _CAMERA.match(camera):
             raise FrigateError("frigate_invalid_request", "攝影機名稱不正確")
         api = await self.api()
-        access = camera_access(await api.raw_config(), camera)
+        raw = await api.raw_config()
+        access = camera_access(raw, camera)
         control = CameraControl(self.session, access)
         await control.connect()
-        return api, control
+        return api, control, raw
 
     async def camera_info(self, msg: dict) -> dict:
         camera = str(msg.get("camera") or "")
         async with self.camera_locks.setdefault(camera, asyncio.Lock()):
-            _api, control = await self._control(camera)
-            return {"camera": camera, **await control.info()}
+            api, control, raw = await self._control(camera)
+            info = await control.info()
+            # Also catches 畫質 changed on the camera's own page or app.
+            await self._name_live_streams(api, raw, camera, control, info["quality"])
+            return {"camera": camera, **info}
+
+    def _busy(self) -> bool:
+        """A camera job runs; it may be rewriting or restarting Frigate."""
+
+        return self.active is not None and not self.active.done()
+
+    async def _name_live_streams(
+        self,
+        api: FrigateApi,
+        raw: str,
+        camera: str,
+        control: CameraControl,
+        quality: list[dict] | None,
+        *,
+        exact: bool = False,
+    ) -> tuple[dict[str, dict], dict[str, str] | None]:
+        """Name the camera's live streams after its sizes (module docstring).
+
+        Returns which ONVIF stream each restream plays and the new names (None
+        when nothing changed). The stream addresses are only asked for when
+        the profile order would rename something, or ``exact`` asks. Best
+        effort: a failure is logged and leaves the names as they were.
+        """
+
+        matched: dict[str, dict] = {}
+        try:
+            sources = stream_sources(raw, camera)
+            current = _camera_section(raw, camera)
+            live = current.get("live") if isinstance(current.get("live"), dict) else {}
+            streams = (
+                live.get("streams") if isinstance(live.get("streams"), dict) else {}
+            )
+            if not quality or not sources:
+                return matched, None
+            matched = match_restreams(quality, {}, sources)
+            if not exact and renamed_streams(streams, camera, matched) is None:
+                return matched, None
+            profiles = [s["profile"] for s in quality if s.get("profile")]
+            uris = await control.stream_uris(profiles)
+            matched = match_restreams(quality, uris, sources)
+            renamed = renamed_streams(streams, camera, matched)
+            if renamed is None or self._busy():
+                return matched, None
+            await api.set_live_streams(camera, renamed)
+            return matched, renamed
+        except (FrigateError, CameraError) as err:
+            _LOGGER.warning(
+                "Could not rename the live streams of %s: %s", camera, err.message
+            )
+        except Exception:  # noqa: BLE001 - the camera's settings still answer
+            _LOGGER.exception("Could not rename the live streams of %s", camera)
+        return matched, None
+
+    async def _follow_detect(
+        self,
+        raw: str,
+        camera: str,
+        matched: dict[str, dict],
+        profile: str,
+        before: tuple[Any, Any],
+    ) -> bool:
+        """Start the restart that gives ``detect`` the stream's new shape, if due.
+
+        The camera has already changed; nothing here may fail the request.
+        """
+
+        try:
+            current = _camera_section(raw, camera)
+            size = detect_resize(current, camera, matched, profile, before)
+            if size is None:
+                return False
+            await self.load()
+            label = str(current.get("friendly_name") or camera)[:60]
+            self._start(
+                "configure",
+                str(uuid.uuid4()),
+                {"camera": camera, "label": label},
+                lambda job: self._resize_detect(job, camera, size),
+            )
+        except FrigateError as err:
+            # Another camera job runs. Frigate keeps scaling detect frames to
+            # the old size until the next 畫質 change.
+            _LOGGER.warning(
+                "Kept the detect size of %s for now: %s", camera, err.message
+            )
+            return False
+        except Exception:  # noqa: BLE001 - the 畫質 change itself went through
+            _LOGGER.exception("Could not follow the new detect size of %s", camera)
+            return False
+        return True
+
+    async def _resize_detect(
+        self, job: dict, camera: str, size: tuple[int, int]
+    ) -> dict:
+        """``detect`` takes the stream's new size; Frigate reads it at start only."""
+
+        api = await self.api()
+        width, height = size
+        job.update(stage="configure", message="寫入新的畫面尺寸")
+        await api.config_set(
+            {"cameras": {camera: {"detect": {"width": width, "height": height}}}}
+        )
+        job.update(stage="restart", message="重新啟動 Frigate（約 1 分鐘）")
+        await api.restart()
+        await self._wait_back(api)
+        job.update(stage="verify", message="等待攝影機畫面")
+        fps = await self._wait_fps(api, camera)
+        return {
+            "camera": camera,
+            "restarted": True,
+            "fps": fps,
+            "detect": {"width": width, "height": height},
+        }
 
     async def camera_control(self, msg: dict) -> dict:
         camera, op = str(msg.get("camera") or ""), str(msg.get("op") or "")
         async with self.camera_locks.setdefault(camera, asyncio.Lock()):
-            api, control = await self._control(camera)
+            api, control, raw = await self._control(camera)
             result: dict[str, Any] = {"camera": camera, "op": op}
             if op == "move":
                 await control.move(
@@ -1756,10 +2112,28 @@ class FrigateBridge:
                 result["image"] = await control.image()
             elif op == "quality":
                 changes = dict(msg.get("quality") or {})
-                if not msg.get("profile") or not changes:
+                profile = str(msg.get("profile") or "")
+                if not profile or not changes:
                     raise FrigateError("frigate_invalid_request", "沒有要變更的設定")
-                await control.set_quality(str(msg["profile"]), changes)
+                before = await control.set_quality(profile, changes)
                 result["quality"] = await control.quality()
+                after = next(
+                    (s for s in result["quality"] if s.get("profile") == profile), {}
+                )
+                # Frigate and the MAX'Is App name streams by size: follow it.
+                matched, renamed = await self._name_live_streams(
+                    api,
+                    raw,
+                    camera,
+                    control,
+                    result["quality"],
+                    exact=(after.get("width"), after.get("height")) != before,
+                )
+                if renamed:
+                    result["liveStreams"] = renamed
+                result["restarting"] = await self._follow_detect(
+                    raw, camera, matched, profile, before
+                )
             elif op == "clock":
                 await control.set_clock(
                     bool(msg.get("ntp")),
@@ -2282,10 +2656,16 @@ class _MemoryStore:
         self.data = json.loads(json.dumps(data))
 
 
-def camera_label(raw: str, camera: str) -> str:
+def _camera_section(raw: str, camera: str) -> dict:
+    """``cameras.<camera>`` of Frigate's configuration file, or {}."""
+
     cameras = _yaml(raw).get("cameras")
     current = cameras.get(camera) if isinstance(cameras, dict) else None
-    label = current.get("friendly_name") if isinstance(current, dict) else None
+    return current if isinstance(current, dict) else {}
+
+
+def camera_label(raw: str, camera: str) -> str:
+    label = _camera_section(raw, camera).get("friendly_name")
     return str(label or camera)[:60]
 
 

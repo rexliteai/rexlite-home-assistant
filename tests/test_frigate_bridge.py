@@ -346,6 +346,110 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(m.pick_streams([{"uri": "z", "ok": False}]), (None, None))
 
 
+class StreamNameHelperTests(unittest.TestCase):
+    def test_names_are_the_platforms_size_tiers(self):
+        self.assertEqual(m.size_name(2688, 1520), "2K")
+        self.assertEqual(m.size_name(1920, 1080), "1080P")
+        self.assertEqual(m.size_name(3840, 2160), "4K")
+        self.assertEqual(m.size_name(1080, 1920), "1080P")  # corridor mode
+        self.assertEqual(m.size_name(640, 352), "352P")
+        self.assertEqual(m.size_name(None, 720), "")
+        self.assertEqual(
+            m.stream_names(
+                {"width": 2688, "height": 1520}, {"width": 640, "height": 480}
+            ),
+            ("2K", "480P"),
+        )
+        # Two streams never share a name; an unknown size keeps a plain one.
+        same = {"width": 1280, "height": 720}
+        self.assertEqual(m.stream_names(same, same), ("720P", "子串流"))
+        self.assertEqual(m.stream_names({}, None), ("主串流", "子串流"))
+
+    def test_restreams_are_matched_to_profiles_by_rtsp_path(self):
+        base = "rtsp://192.168.1.9:554/cam/realmonitor?channel=1"
+        sources = {"main": f"{base}&subtype=0", "sub": f"{base}&subtype=1#x"}
+        # This camera lists its sub stream first, and ONVIF adds a query.
+        quality = [
+            {"profile": "minor", "width": 640, "height": 480},
+            {"profile": "major", "width": 2560, "height": 1440},
+        ]
+        uris = {
+            "minor": f"{base}&subtype=1&unicast=true&proto=Onvif",
+            "major": f"{base}&subtype=0&unicast=true&proto=Onvif",
+        }
+        matched = m.match_restreams(quality, uris, sources)
+        self.assertEqual(
+            (matched["main"]["profile"], matched["sub"]["profile"]), ("major", "minor")
+        )
+        # Without addresses the camera's own order stands in.
+        matched = m.match_restreams(quality, {}, sources)
+        self.assertEqual(matched["main"]["profile"], "minor")
+        # A restream no single profile plays is left out.
+        twins = {"minor": uris["major"], "major": uris["major"]}
+        self.assertEqual(list(m.match_restreams(quality, twins, sources)), [])
+
+    def test_only_size_names_of_the_cameras_restreams_change(self):
+        matched = {
+            "main": {"width": 1920, "height": 1080},
+            "sub": {"width": 640, "height": 480},
+        }
+        streams = {"1520P": "cam", "子串流": "cam_sub", "門口": "door"}
+        self.assertEqual(
+            list(m.renamed_streams(streams, "cam", matched).items()),
+            [("1080P", "cam"), ("480P", "cam_sub"), ("門口", "door")],
+        )
+        # Names someone chose stay; nothing to change is None.
+        self.assertIsNone(
+            m.renamed_streams({"高畫質": "cam", "480P": "cam_sub"}, "cam", matched)
+        )
+        # A stream without a known size keeps its name.
+        self.assertEqual(
+            m.renamed_streams(
+                {"1440P": "cam", "360P": "cam_sub"}, "cam", {"main": matched["main"]}
+            ),
+            {"1080P": "cam", "360P": "cam_sub"},
+        )
+        # Never two entries under one name.
+        self.assertIsNone(
+            m.renamed_streams({"720P": "cam", "1080P": "door"}, "cam", matched)
+        )
+        # Nothing Frigate's query form would read differently.
+        self.assertIsNone(m.renamed_streams({"720P": "123"}, "123", matched))
+        self.assertIsNone(
+            m.renamed_streams({"720P": "cam", "a.b": "x"}, "cam", matched)
+        )
+
+    def test_detect_follows_a_reshaped_detect_stream_only(self):
+        current = {
+            "ffmpeg": {
+                "inputs": [
+                    {"path": "rtsp://127.0.0.1:8554/cam", "roles": ["record"]},
+                    {"path": "rtsp://127.0.0.1:8554/cam_sub", "roles": ["detect"]},
+                ]
+            },
+            "detect": {"width": 640, "height": 360},
+        }
+        sub = {"profile": "p2", "width": 640, "height": 480}
+        self.assertEqual(
+            m.detect_resize(current, "cam", {"sub": sub}, "p2", (640, 360)), (640, 480)
+        )
+        # Same shape: Frigate only scales it.
+        wide = {**sub, "width": 1280, "height": 720}
+        self.assertIsNone(
+            m.detect_resize(current, "cam", {"sub": wide}, "p2", (640, 360))
+        )
+        # The main stream is not the one decoded for detection here.
+        main = {"profile": "p1", "width": 1440, "height": 1080}
+        self.assertIsNone(
+            m.detect_resize(current, "cam", {"main": main}, "p1", (2560, 1440))
+        )
+        # A size someone chose stays.
+        chosen = {**current, "detect": {"width": 320, "height": 180}}
+        self.assertIsNone(
+            m.detect_resize(chosen, "cam", {"sub": sub}, "p2", (640, 360))
+        )
+
+
 class StatusTests(unittest.IsolatedAsyncioTestCase):
     async def test_status_lists_cameras_with_live_frames(self):
         status = await bridge(Frigate()).status()
@@ -468,7 +572,8 @@ class AddTests(unittest.IsolatedAsyncioTestCase):
                 },
                 "detect": {"enabled": True, "fps": 5, "width": 640, "height": 360},
                 "record": {"enabled": True},
-                "live": {"streams": {"1440P": "vigi_c540v", "360P": "vigi_c540v_sub"}},
+                # Named like the platform's 畫質 tab (2560×1440 is 2K).
+                "live": {"streams": {"2K": "vigi_c540v", "360P": "vigi_c540v_sub"}},
                 "onvif": {
                     "host": "192.168.1.72",
                     "port": 2020,

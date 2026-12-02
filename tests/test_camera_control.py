@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import contextlib
 import importlib.util
 import json
 import re
@@ -10,7 +12,9 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import yaml
 
 PACKAGE = Path(__file__).parents[1] / "custom_components/rexlite"
 package = types.ModuleType("rexlite_camera_control_tests")
@@ -63,6 +67,28 @@ ENVELOPE = (
     "<s:Body>{}</s:Body></s:Envelope>"
 )
 BASE = "http://192.168.2.170:2020"
+# The same camera as the hub named its streams by height before 0.1.68, with
+# Frigate's detect size taken from the sub stream.
+NAMED = (
+    RAW
+    + f"""    detect:
+      width: 640
+      height: 360
+    live:
+      streams:
+        1440P: {CAMERA}
+        360P: {CAMERA}_sub
+"""
+)
+
+
+def flatten(data: dict, prefix: str = ""):
+    for key, value in data.items():
+        path = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            yield from flatten(value, path)
+        else:
+            yield path, value
 
 
 class Response:
@@ -115,6 +141,10 @@ class Site:
         self.offers: list[tuple[str, str]] = []
         self.backchannel = True
         self.ntp = ""
+        # Frigate's config/set: (query keys and values in order, JSON body).
+        self.config_sets: list[tuple[list[tuple[str, str]], dict]] = []
+        self.reject_config = False
+        self.restarts = 0
 
     def request(self, method: str, url, **kwargs):
         parts = urlsplit(str(url))
@@ -125,6 +155,13 @@ class Site:
                 return Response(200, json.dumps(self.raw))
             if parts.path.endswith("/latest.jpg"):
                 return Response(200, b"\xff\xd8jpeg\xff\xd9")
+            if (method, parts.path) == ("PUT", "/api/config/set"):
+                return self.config_set(parts.query, kwargs["json"])
+            if (method, parts.path) == ("POST", "/api/restart"):
+                self.restarts += 1
+                return Response(200, {"success": True})
+            if parts.path == "/api/stats":
+                return Response(200, {"cameras": {CAMERA: {"camera_fps": 5.0}}})
             return Response(404, "")
         if parts.port == 1984:
             query = dict(
@@ -176,6 +213,58 @@ class Site:
 
     def reply(self, inner: str):
         return Response(200, ENVELOPE.format(inner))
+
+    def config_set(self, query: str, body: dict):
+        """Frigate's ``PUT /api/config/set`` on the YAML file, in its order.
+
+        Query keys apply first and in order, values through
+        ``ast.literal_eval`` unless they hold a comma; otherwise the body's
+        ``config_data`` is flattened. "" deletes a key (a missing one is a 500).
+        """
+
+        pairs = [(k, v[0]) for k, v in parse_qs(query, keep_blank_values=True).items()]
+        self.config_sets.append((pairs, body))
+        if self.reject_config:
+            return Response(400, {"success": False, "message": "Error parsing config."})
+        updates = []
+        for key, value in pairs:
+            if "," not in value:
+                with contextlib.suppress(ValueError, SyntaxError):
+                    value = ast.literal_eval(value)
+            updates.append((key, value))
+        if not pairs:
+            updates = list(flatten(body["config_data"]))
+        config = yaml.safe_load(self.raw)
+        for key, value in updates:
+            *path, last = key.split(".")
+            target = config
+            for part in path:
+                if not isinstance(target.get(part), dict):
+                    target[part] = {}
+                target = target[part]
+            if value == "":
+                if last not in target:
+                    return Response(500, {"success": False})
+                del target[last]
+            else:
+                target[last] = value
+        self.raw = yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
+        return Response(
+            200, {"success": True, "message": "Config successfully updated"}
+        )
+
+    def live_streams(self) -> dict:
+        return (
+            yaml.safe_load(self.raw)["cameras"][CAMERA].get("live", {}).get("streams")
+        )
+
+    def on_GetStreamUri(self, body):
+        path = "stream1" if "profile_1" in body else "stream2"
+        return self.reply(
+            "<trt:GetStreamUriResponse><trt:MediaUri>"
+            f"<tt:Uri>rtsp://192.168.0.60:554/{path}</tt:Uri>"
+            "</trt:MediaUri></trt:GetStreamUriResponse>"
+        )
 
     def on_GetCapabilities(self, _body):
         imaging = (
@@ -329,7 +418,7 @@ def bridge(site: Site):
         await asyncio.sleep(0)
 
     return bridge_module.FrigateBridge(
-        store=None,
+        store=bridge_module._MemoryStore(),
         session=site,
         create_task=lambda coro, name: asyncio.get_running_loop().create_task(coro),
         time_zone=lambda: "Asia/Taipei",
@@ -533,6 +622,121 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             await bridge(site).camera_info({"camera": CAMERA})
         self.assertEqual(caught.exception.code, "camera_auth_failed")
         self.assertIn("重新加入", caught.exception.message)
+
+
+def quality(profile: str, width: int, height: int) -> dict:
+    return {
+        "camera": CAMERA,
+        "op": "quality",
+        "profile": profile,
+        "quality": {"width": width, "height": height},
+    }
+
+
+class StreamNameTests(unittest.IsolatedAsyncioTestCase):
+    """Frigate's live stream names follow 畫質; the MAX'Is App shows them."""
+
+    def site(self) -> Site:
+        site = Site()
+        site.raw = NAMED
+        return site
+
+    async def test_quality_change_renames_the_streams_in_one_ordered_write(self):
+        site = self.site()
+        result = await bridge(site).camera_control(quality("profile_1", 1920, 1080))
+        sub = f"{CAMERA}_sub"
+        self.assertEqual(result["liveStreams"], {"1080P": CAMERA, "360P": sub})
+        self.assertFalse(result["restarting"])
+        self.assertEqual(len(site.config_sets), 1)
+        pairs, body = site.config_sets[0]
+        prefix = f"cameras.{CAMERA}.live.streams"
+        # Dropped, then written again: the main stream stays first.
+        self.assertEqual(
+            pairs,
+            [(prefix, ""), (f"{prefix}.1080P", CAMERA), (f"{prefix}.360P", sub)],
+        )
+        self.assertEqual(body, {"requires_restart": 0})
+        self.assertEqual(
+            list(site.live_streams().items()), [("1080P", CAMERA), ("360P", sub)]
+        )
+        self.assertEqual(site.restarts, 0)
+
+    async def test_camera_info_catches_changes_made_on_the_camera(self):
+        site = self.site()
+        site.encoders[0].update(w=1920, h=1080)  # on the camera's own page
+        b = bridge(site)
+        await b.camera_info({"camera": CAMERA})
+        self.assertEqual(list(site.live_streams()), ["1080P", "360P"])
+        # Names that already fit cost no address lookup and no write.
+        site.actions.clear()
+        await b.camera_info({"camera": CAMERA})
+        self.assertEqual(len(site.config_sets), 1)
+        self.assertNotIn("GetStreamUri", [name for name, _body in site.actions])
+
+    async def test_bitrate_only_changes_nothing_in_frigate(self):
+        site = Site()
+        site.raw = NAMED.replace("1440P:", "2K:")
+        result = await bridge(site).camera_control(
+            {**quality("profile_1", 0, 0), "quality": {"bitrate": 3072}}
+        )
+        self.assertEqual(site.encoders[0]["kbps"], 3072)
+        self.assertNotIn("liveStreams", result)
+        self.assertFalse(result["restarting"])
+        self.assertEqual(site.config_sets, [])
+        self.assertNotIn("GetStreamUri", [name for name, _body in site.actions])
+
+    async def test_names_someone_chose_and_other_streams_stay(self):
+        site = Site()
+        site.raw = NAMED.replace("1440P:", "高畫質:") + f"        門口: {CAMERA}_talk\n"
+        await bridge(site).camera_control(quality("profile_2", 1280, 720))
+        self.assertEqual(
+            list(site.live_streams().items()),
+            [("高畫質", CAMERA), ("720P", f"{CAMERA}_sub"), ("門口", f"{CAMERA}_talk")],
+        )
+
+    async def test_same_shape_keeps_detect_and_frigate_running(self):
+        site = self.site()
+        b = bridge(site)
+        result = await b.camera_control(quality("profile_2", 1280, 720))
+        # The main stream also gets the platform's name (2560×1440 is 2K).
+        self.assertEqual(result["liveStreams"], {"2K": CAMERA, "720P": f"{CAMERA}_sub"})
+        self.assertFalse(result["restarting"])
+        self.assertIsNone(b.active)
+        detect = yaml.safe_load(site.raw)["cameras"][CAMERA]["detect"]
+        self.assertEqual((detect["width"], detect["height"]), (640, 360))
+
+    async def test_a_reshaped_detect_stream_restarts_frigate_with_its_size(self):
+        site = self.site()
+        b = bridge(site)
+        result = await b.camera_control(quality("profile_2", 640, 480))
+        self.assertTrue(result["restarting"])
+        self.assertEqual(result["liveStreams"], {"2K": CAMERA, "480P": f"{CAMERA}_sub"})
+        await b.active
+        (job,) = b.jobs.values()
+        self.assertEqual((job["kind"], job["state"]), ("configure", "completed"))
+        self.assertEqual(job["label"], "VIGI C540V")
+        self.assertEqual(job["result"]["detect"], {"width": 640, "height": 480})
+        _pairs, body = site.config_sets[-1]
+        self.assertEqual(
+            body,
+            {
+                "requires_restart": 1,
+                "config_data": {
+                    "cameras": {CAMERA: {"detect": {"width": 640, "height": 480}}}
+                },
+            },
+        )
+        self.assertEqual(site.restarts, 1)
+
+    async def test_a_refused_rename_still_saves_the_camera(self):
+        site = self.site()
+        site.reject_config = True
+        with self.assertLogs(bridge_module._LOGGER, "WARNING"):
+            result = await bridge(site).camera_control(quality("profile_1", 1920, 1080))
+        self.assertEqual(site.encoders[0]["w"], 1920)
+        self.assertEqual(result["quality"][0]["width"], 1920)
+        self.assertNotIn("liveStreams", result)
+        self.assertEqual(list(site.live_streams()), ["1440P", "360P"])
 
 
 if __name__ == "__main__":
