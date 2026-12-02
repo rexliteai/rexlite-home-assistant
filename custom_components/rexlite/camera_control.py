@@ -473,12 +473,21 @@ class CameraControl:
             streams.append(stream)
         return streams
 
-    async def set_quality(self, profile: str, changes: dict) -> None:
-        """Rewrite one encoder; ONVIF wants the whole configuration back."""
+    async def set_quality(
+        self, profile: str, changes: dict
+    ) -> tuple[int | None, int | None]:
+        """Rewrite one encoder; ONVIF wants the whole configuration back.
+
+        Returns the stream's width and height from before the change.
+        """
 
         encoder = next((e for p, e in await self._encoders() if p == profile), None)
         if encoder is None:
             raise CameraError("camera_unsupported", "找不到這個串流")
+        before = (
+            _int(_text(encoder, "Resolution", "Width")),
+            _int(_text(encoder, "Resolution", "Height")),
+        )
         for path, key in (
             (("Resolution", "Width"), "width"),
             (("Resolution", "Height"), "height"),
@@ -498,6 +507,20 @@ class CameraControl:
             f'<trt:Configuration token="{escape(encoder.get("token"))}">{children}'
             "</trt:Configuration><trt:ForcePersistence>true</trt:ForcePersistence>",
         )
+        return before
+
+    async def stream_uris(self, profiles: list[str]) -> dict[str, str]:
+        """RTSP address of each profile, without credentials; failures left out."""
+
+        assert self.client is not None
+        media = self.urls.get("Media")
+        found: dict[str, str] = {}
+        for token in profiles if media else []:
+            with contextlib.suppress(CameraError, ValueError):
+                uri = await self.client.stream_uri(media, token)
+                if uri:
+                    found[token] = uri
+        return found
 
     # Clock -----------------------------------------------------------------
 
