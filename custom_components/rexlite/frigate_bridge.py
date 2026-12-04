@@ -45,6 +45,9 @@ Camera settings (recording, detection, retention, tracked objects) change
 live through Frigate's update topics, except switching recording on: Frigate
 only gives an ffmpeg process its recording output when recording was enabled
 at start (``frigate/config/camera/camera.py``), so that one restarts Frigate.
+A camera's display name (``friendly_name``) is read by no camera process: it
+is written with ``requires_restart: 0`` and no update topic, so Frigate's API
+takes the new configuration at once and ``/api/config`` shows the new name.
 
 A camera's ``live.streams`` name its restreams by size ("2K", "1080P",
 "480P", the platform's 畫質 names). Frigate's UI shows these names, and so
@@ -60,6 +63,18 @@ written again, so the main stream stays first (Frigate's and the App's
 default). When a 畫質 change reshapes the detect stream (another aspect
 ratio), ``detect`` follows it, which needs a restart: a background
 ``configure`` job, as the platform's camera page already shows.
+
+The platform's 歷史紀錄 plays a camera's recordings the way it shows live
+video: the browser's WebRTC offer goes to go2rtc, here to a stream made for
+that one playback, whose source is Frigate's own VOD of the chosen time
+(``/vod/<camera>/start/<s>/end/<e>``: the recordings back to back, gaps
+skipped). ffmpeg copies the video, without re-encoding, and plays it in real
+time (``-re``). A playback starts at the first frame of a recording: Frigate
+cuts the first recording of a VOD back to the key frame before the time asked
+for, which the hub cannot see, so starting anywhere else would put the
+platform's clock off by up to a key frame interval. Seeking is a new playback.
+go2rtc stops a stream's ffmpeg when its last viewer leaves; the hub then
+removes the stream, and allows only a few playbacks at a time.
 
 Camera credentials are written into the Frigate configuration on this hub
 (that is where Frigate needs them) and remembered in this hub's private HA
@@ -90,7 +105,9 @@ import base64
 import contextlib
 import json
 import logging
+import math
 import re
+import secrets
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -147,7 +164,8 @@ _OPENAPI_STATES = {
     "camera_locked": "locked",
     "camera_unreachable": "unreachable",
 }
-BRIDGE_API_VERSION = 1
+# 2: recordings and playback (歷史紀錄); configure renames a camera.
+BRIDGE_API_VERSION = 2
 FRIGATE_CANDIDATES = ("http://127.0.0.1:5050", "http://127.0.0.1:5000")
 GO2RTC_URL = "http://127.0.0.1:1984"
 RESTREAM_URL = "rtsp://127.0.0.1:8554/{name}"
@@ -185,6 +203,28 @@ SIZE_TIERS = (
 )
 # Aspect ratios this close are the same shape (2688×1520 and 1920×1080).
 ASPECT_TOLERANCE = 0.03
+# 歷史紀錄 (see the module docstring). A recordings request covers at most two
+# days (the platform asks for one); recordings this close are one period on
+# its timeline, which shows at most this many alerts and detections.
+MAX_RECORDINGS_SECONDS = 2 * 86400
+RECORDING_GAP_SECONDS = 5
+MAX_RECORDING_EVENTS = 200
+# One playback plays at most an hour; the platform then starts the next one.
+MAX_PLAYBACK_SECONDS = 3600
+# Playbacks at once: each runs an ffmpeg that copies a recorded main stream.
+MAX_PLAYBACKS = 4
+# go2rtc runs in the Frigate container, where Frigate's nginx answers on 5000
+# whichever port the hub publishes it on. ``#input=file`` adds ``-re``.
+PLAYBACK_SOURCE = (
+    "ffmpeg:http://127.0.0.1:5000/vod/{camera}/start/{start}/end/{end}"
+    "/index.m3u8#input=file#video=copy"
+)
+_PLAYBACK = re.compile(r"^rexlite_playback_[0-9a-f]{8}_")
+# Frigate's VOD leaves out recordings shorter or longer than these
+# (``frigate/api/media.py``; ``MAX_SEGMENT_DURATION``).
+MIN_CLIP_MS = 100
+MAX_CLIP_MS = 600_000
+_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _component(name: str):
@@ -288,12 +328,17 @@ class FrigateApi:
         self.base_url = base_url
 
     async def get(
-        self, path: str, *, seconds: float = 10, headers: dict | None = None
+        self,
+        path: str,
+        *,
+        seconds: float = 10,
+        headers: dict | None = None,
+        params: dict[str, Any] | None = None,
     ) -> Any:
         status, payload = await _send(
             self.session,
             "GET",
-            _url(self.base_url, "/api" + path),
+            _url(self.base_url, "/api" + path, params),
             seconds=seconds,
             headers=headers,
         )
@@ -329,12 +374,17 @@ class FrigateApi:
         return payload if isinstance(payload, dict) else {}
 
     async def config_set(
-        self, config_data: dict, update_topic: str | None = None
+        self, config_data: dict, update_topic: str | None = None, *, live: bool = False
     ) -> None:
-        """Write config; without an update topic it applies at the next restart."""
+        """Write config; without an update topic it applies at the next restart.
+
+        ``live`` is for keys no camera process reads (``friendly_name``): with
+        ``requires_restart: 0`` Frigate (0.17.1 ``config_set``) swaps in the new
+        configuration at once, so ``/api/config`` shows it without a restart.
+        """
 
         body: dict[str, Any] = {
-            "requires_restart": 0 if update_topic else 1,
+            "requires_restart": 0 if update_topic or live else 1,
             "config_data": config_data,
         }
         if update_topic:
@@ -861,6 +911,186 @@ def _public_job(job: dict) -> dict:
     }
 
 
+def _float(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _camera_arg(msg: dict) -> str:
+    camera = str(msg.get("camera") or "")
+    if not _CAMERA.match(camera):
+        raise FrigateError("frigate_invalid_request", "攝影機名稱不正確")
+    return camera
+
+
+def _window(msg: dict, longest: int) -> tuple[int, int]:
+    """A request's ``start`` and ``end`` (epoch seconds), ``longest`` apart at most."""
+
+    start, end = _int(msg.get("start")), _int(msg.get("end"))
+    if end is None and start is not None:
+        end = start + longest
+    if start is None or end is None or start < 0 or end <= start:
+        raise FrigateError("frigate_invalid_request", "時間範圍不正確")
+    return start, min(end, start + longest)
+
+
+def recording_segments(payload: Any) -> list[tuple[float, float, float]]:
+    """``(start, end, duration)`` of Frigate's recordings list, oldest first."""
+
+    rows = []
+    for item in payload if isinstance(payload, list) else []:
+        if not isinstance(item, dict):
+            continue
+        start, end = _float(item.get("start_time")), _float(item.get("end_time"))
+        if start is None or end is None or end <= start:
+            continue
+        duration = _float(item.get("duration"))
+        if not duration or duration <= 0:
+            duration = end - start
+        rows.append((start, end, duration))
+    rows.sort()
+    return rows
+
+
+def _video_times(
+    segments: list[tuple[float, float, float]],
+) -> list[tuple[float, float]]:
+    """When each recording's video begins and ends.
+
+    Frigate's times, except for a recording that overlaps the next one: its
+    video does not hold that stretch twice. After Frigate starts or a camera
+    reconnects, the first recording also holds frames buffered before its
+    start time, so its video ends where the next one begins (2026-12-04: a
+    recording at 19:14:41–51, the next at 19:14:49, and the first one's
+    picture clock read 19:14:39).
+    """
+
+    times = []
+    for index, (start, end, _duration) in enumerate(segments):
+        if index + 1 < len(segments) and end - segments[index + 1][0] > 0.5:
+            shift = end - segments[index + 1][0]
+            start, end = start - shift, end - shift
+        times.append((start, end))
+    return times
+
+
+def recording_periods(
+    segments: list[tuple[float, float, float]], start: float, end: float
+) -> list[dict]:
+    """The recorded stretches between ``start`` and ``end``, for a timeline."""
+
+    periods: list[list[float]] = []
+    for seg_start, seg_end in _video_times(segments):
+        seg_start, seg_end = max(seg_start, start), min(seg_end, end)
+        if seg_end <= seg_start:
+            continue
+        if periods and seg_start <= periods[-1][1] + RECORDING_GAP_SECONDS:
+            periods[-1][1] = max(periods[-1][1], seg_end)
+        else:
+            periods.append([seg_start, seg_end])
+    return [{"start": math.floor(s), "end": math.ceil(e)} for s, e in periods]
+
+
+def playback_start(
+    segments: list[tuple[float, float, float]], wanted: float
+) -> float | None:
+    """Where a playback from ``wanted`` begins: the start of a recording.
+
+    The recording that holds ``wanted`` (or the next one), moved back past
+    any recording that overlaps its start, so Frigate's VOD cuts none of them
+    (see the module docstring).
+    """
+
+    holding = [s for s, e, _d in segments if s <= wanted < e]
+    later = [s for s, _e, _d in segments if s > wanted]
+    begin = min(holding) if holding else min(later, default=None)
+    while begin is not None:
+        earlier = [s for s, e, _d in segments if s < begin < e]
+        if not earlier:
+            return begin
+        begin = min(earlier)
+    return None
+
+
+def playback_timeline(
+    segments: list[tuple[float, float, float]], start: float, end: float
+) -> list[dict]:
+    """Where a playback's seconds fall in time, as Frigate's VOD joins them.
+
+    ``/vod`` plays the recordings between ``start`` (a recording's start, from
+    ``playback_start``) and ``end`` back to back: gaps are skipped and the
+    last one is cut at ``end`` (``frigate/api/media.py``). Second ``p`` of the
+    playback shows ``run["start"] + p - run["at"]`` of the run it falls in,
+    in the times of the recordings' video (``_video_times``).
+    """
+
+    runs: list[dict] = []
+    at = 0.0
+    video = _video_times(segments)
+    for (seg_start, seg_end, duration), (begin, _) in zip(segments, video, strict=True):
+        if seg_end <= start or seg_start > end:
+            continue
+        ms = int(duration * 1000)
+        if seg_end > end:
+            ms -= int((seg_end - end) * 1000)
+        if not MIN_CLIP_MS <= ms < MAX_CLIP_MS:
+            continue
+        length = ms / 1000
+        if runs and abs(begin - runs[-1]["end"]) < 0.5:
+            runs[-1]["end"] = round(runs[-1]["end"] + length, 3)
+        else:
+            runs.append(
+                {
+                    "at": round(at, 3),
+                    "start": round(begin, 3),
+                    "end": round(begin + length, 3),
+                }
+            )
+        at += length
+    return runs
+
+
+def review_events(payload: Any) -> list[dict]:
+    """Frigate's review items (alerts and detections), oldest first."""
+
+    events = []
+    for item in payload if isinstance(payload, list) else []:
+        if not isinstance(item, dict):
+            continue
+        begin = _float(item.get("start_time"))
+        if begin is None:
+            continue
+        finish = _float(item.get("end_time"))
+        data = item.get("data") if isinstance(item.get("data"), dict) else {}
+        objects = {str(o)[:32] for o in data.get("objects") or [] if isinstance(o, str)}
+        events.append(
+            {
+                "start": math.floor(begin),
+                "end": math.ceil(finish) if finish is not None else None,
+                "severity": "alert" if item.get("severity") == "alert" else "detection",
+                "objects": sorted(objects)[:8],
+            }
+        )
+    events.sort(key=lambda event: event["start"])
+    return events[-MAX_RECORDING_EVENTS:]
+
+
+def recording_days(payload: Any) -> list[str]:
+    """Days with recordings (``YYYY-MM-DD``, the hub's time zone), newest first."""
+
+    if isinstance(payload, dict):
+        days = [day for day, recorded in payload.items() if recorded]
+    elif isinstance(payload, list):
+        days = [item.get("day") for item in payload if isinstance(item, dict)]
+    else:
+        days = []
+    found = {day for day in days if isinstance(day, str) and _DAY.match(day)}
+    return sorted(found, reverse=True)
+
+
 class FrigateBridge:
     """``rexlite/frigate/*`` logic; HA is injected so it stays testable."""
 
@@ -935,6 +1165,10 @@ class FrigateBridge:
         self.recoveries = 0
         self.last_recovery: dict | None = None
         self.capture_lock = asyncio.Lock()
+        # Playback streams being set up (not watched yet), and whether this HA
+        # has started any since it started (the minute timer then prunes).
+        self.playback_pending: set[str] = set()
+        self.played = False
 
     # Storage ---------------------------------------------------------------
 
@@ -1916,29 +2150,39 @@ class FrigateBridge:
         job["label"] = str(current.get("friendly_name") or camera)
         sections = settings_patch(current, changes)
         before = camera_settings(current)
+        # The display name belongs to no section (see the module docstring).
+        renamed: dict[str, str] = {}
+        if "name" in changes and changes["name"] != current.get("friendly_name"):
+            renamed["friendly_name"] = changes["name"]
         # See the module docstring: recording only starts after a restart.
         restart = changes.get("record") is True and not before["record"]
         job.update(stage="configure", message="寫入 Frigate 設定")
         fps = None
         if restart:
-            await api.config_set({"cameras": {camera: sections}})
+            await api.config_set({"cameras": {camera: {**sections, **renamed}}})
             job.update(stage="restart", message="重新啟動 Frigate（約 1 分鐘）")
             await api.restart()
             await self._wait_back(api)
             job.update(stage="verify", message="等待攝影機畫面")
             fps = await self._wait_fps(api, camera)
         else:
+            if renamed:
+                await api.config_set({"cameras": {camera: renamed}}, live=True)
             for section, value in sections.items():
                 await api.config_set(
                     {"cameras": {camera: {section: value}}},
                     f"config/cameras/{camera}/{section}",
                 )
-        after = (await api.config(fresh=True)).get("cameras", {}).get(camera)
+        # Bypasses nginx's 5 s cache of /api/config and refreshes it, so the
+        # next status already shows the new settings and name.
+        fresh = (await api.config(fresh=True)).get("cameras", {}).get(camera)
+        after = fresh if isinstance(fresh, dict) else {}
         return {
             "camera": camera,
+            "name": str(after.get("friendly_name") or camera),
             "restarted": restart,
             "fps": fps,
-            "settings": camera_settings(after if isinstance(after, dict) else {}),
+            "settings": camera_settings(after),
         }
 
     # Camera-side settings (ONVIF) --------------------------------------------
@@ -2185,6 +2429,154 @@ class FrigateBridge:
             "talk": talk and accepts_audio(answer),
             "answer": answer,
         }
+
+    # Recordings and playback (歷史紀錄) ---------------------------------------
+
+    async def recordings(self, msg: dict) -> dict:
+        """A camera's recordings between ``start`` and ``end``, for 歷史紀錄.
+
+        ``periods`` are the recorded stretches, ``events`` Frigate's alerts and
+        detections, ``days`` every day (in the hub's time zone) with recordings
+        and ``record`` whether the camera records now.
+        """
+
+        camera = _camera_arg(msg)
+        start, end = _window(msg, MAX_RECORDINGS_SECONDS)
+        api = await self.api()
+        config = await api.config()
+        cameras = (
+            config.get("cameras") if isinstance(config.get("cameras"), dict) else {}
+        )
+        current = cameras.get(camera)
+        if not isinstance(current, dict):
+            raise FrigateError("frigate_camera_not_found", "Frigate 已沒有這台攝影機")
+        record = (
+            current.get("record") if isinstance(current.get("record"), dict) else {}
+        )
+        # Frigate's defaults for after / before are fixed when it starts: send both.
+        segments = recording_segments(
+            await api.get(
+                f"/{camera}/recordings",
+                params={"after": start, "before": end},
+                seconds=15,
+            )
+        )
+        result: dict[str, Any] = {
+            "camera": camera,
+            "record": record.get("enabled") is True,
+            "start": start,
+            "end": end,
+            "periods": recording_periods(segments, start, end),
+            "events": [],
+            "days": [],
+        }
+        # The timeline shows without them. Every review item, seen or not:
+        # ``reviewed=1`` would list only the ones someone has marked seen.
+        with contextlib.suppress(FrigateError):
+            result["events"] = review_events(
+                await api.get(
+                    "/review",
+                    params={
+                        "cameras": camera,
+                        "after": start,
+                        "before": end,
+                        "limit": MAX_RECORDING_EVENTS,
+                    },
+                    seconds=10,
+                )
+            )
+        with contextlib.suppress(FrigateError):
+            result["days"] = recording_days(
+                await api.get(
+                    "/recordings/summary",
+                    params={"timezone": self.time_zone() or "utc", "cameras": camera},
+                    seconds=10,
+                )
+            )
+        return result
+
+    async def playback(self, msg: dict) -> dict:
+        """Answer a browser's WebRTC offer with a camera's recordings.
+
+        Like ``webrtc``, but go2rtc plays a stream made for this playback from
+        Frigate's VOD (see the module docstring). It begins at ``start``, the
+        start of the recording that holds the time asked for, plays until
+        ``end`` (an hour at most), and ``timeline`` says where its seconds fall.
+        """
+
+        camera = _camera_arg(msg)
+        offer = str(msg.get("offer") or "")
+        if not offer.startswith("v=0"):
+            raise FrigateError("frigate_invalid_request", "連線參數不正確")
+        wanted, end = _window(msg, MAX_PLAYBACK_SECONDS)
+        api = await self.api()
+        # From a minute earlier: the recording that holds ``wanted`` began up
+        # to a segment before it, and another may overlap that one's start.
+        segments = recording_segments(
+            await api.get(
+                f"/{camera}/recordings",
+                params={"after": max(0, wanted - 60), "before": end},
+                seconds=10,
+            )
+        )
+        start = playback_start(segments, wanted)
+        timeline = [] if start is None else playback_timeline(segments, start, end)
+        if start is None or not timeline:
+            raise FrigateError("frigate_no_recordings", "這段時間沒有錄影")
+        await self._prune_playbacks(limit=True)
+        name = f"rexlite_playback_{secrets.token_hex(4)}_{camera}"
+        # A millisecond in, so the VOD leaves out a recording that ends where
+        # this one starts.
+        source = PLAYBACK_SOURCE.format(
+            camera=camera, start=f"{start + 0.001:.3f}", end=end
+        )
+        self.playback_pending.add(name)
+        self.played = True
+        try:
+            await self.go2rtc.add(name, source)
+            answer = await self.go2rtc.webrtc(name, offer)
+        except FrigateError as err:
+            await self.go2rtc.remove(name)
+            if err.code == "frigate_unreachable":
+                raise
+            raise FrigateError(
+                "frigate_playback_failed", "錄影回放連線失敗，請稍後再試"
+            ) from err
+        finally:
+            self.playback_pending.discard(name)
+        return {
+            "camera": camera,
+            "start": timeline[0]["start"],
+            "end": end,
+            "timeline": timeline,
+            "answer": answer,
+        }
+
+    async def _prune_playbacks(self, *, limit: bool = False) -> None:
+        """Remove playback streams nobody watches.
+
+        With ``limit``, refuse another playback while ``MAX_PLAYBACKS`` play.
+        """
+
+        playing = len(self.playback_pending)
+        for name, info in (await self.go2rtc.streams()).items():
+            if not _PLAYBACK.match(name) or name in self.playback_pending:
+                continue
+            if isinstance(info, dict) and info.get("consumers"):
+                playing += 1
+            else:
+                await self.go2rtc.remove(name)
+        if limit and playing >= MAX_PLAYBACKS:
+            raise FrigateError(
+                "frigate_playback_busy", "同時回放的畫面已達上限，請先關閉其他回放"
+            )
+
+    async def prune_playbacks(self) -> None:
+        """The minute timer's cleanup, once this HA has started a playback."""
+
+        if self.played:
+            with contextlib.suppress(FrigateError):
+                await self._prune_playbacks()
 
     # VIGI OpenAPI and license plates ----------------------------------------
 
@@ -2765,6 +3157,12 @@ def settings_request(msg: dict) -> dict:
         if not objects or any(o not in TRACKABLE_OBJECTS for o in objects):
             raise FrigateError("frigate_invalid_request", "請至少選擇一種偵測物件")
         changes["objects"] = objects
+    if msg.get("name") is not None:
+        # The display name (``friendly_name``), by the rules ``add`` uses.
+        label = re.sub(r"\s+", " ", str(msg["name"])).strip()
+        if not label or len(label) > 60 or any(ord(ch) < 32 for ch in label):
+            raise FrigateError("frigate_invalid_request", "請輸入 1–60 字的攝影機名稱")
+        changes["name"] = label
     if not changes:
         raise FrigateError("frigate_invalid_request", "沒有要變更的設定")
     return changes
@@ -2910,6 +3308,7 @@ def register_frigate_bridge(hass: Any) -> FrigateBridge:
             await bridge.check_capture()
         except Exception:  # noqa: BLE001 - the next minute tries again
             _LOGGER.exception("Frigate capture check failed")
+        await bridge.prune_playbacks()
 
     async_track_time_interval(
         hass,
@@ -3025,6 +3424,8 @@ def register_frigate_bridge(hass: Any) -> FrigateBridge:
                     [vol.In(TRACKABLE_OBJECTS)],
                     vol.Length(min=1, max=len(TRACKABLE_OBJECTS)),
                 ),
+                # The display name; settings_request normalises and checks it.
+                vol.Optional("name"): str,
             },
             bridge.start_configure,
         ),
@@ -3038,6 +3439,25 @@ def register_frigate_bridge(hass: Any) -> FrigateBridge:
                 vol.Optional("talk", default=False): bool,
             },
             bridge.webrtc,
+        ),
+        handler(
+            "recordings",
+            {
+                vol.Required("camera"): camera,
+                vol.Required("start"): epoch,
+                vol.Required("end"): epoch,
+            },
+            bridge.recordings,
+        ),
+        handler(
+            "playback",
+            {
+                vol.Required("camera"): camera,
+                vol.Required("offer"): vol.All(str, vol.Length(min=10, max=20000)),
+                vol.Required("start"): epoch,
+                vol.Optional("end"): epoch,
+            },
+            bridge.playback,
         ),
         handler(
             "camera_control",

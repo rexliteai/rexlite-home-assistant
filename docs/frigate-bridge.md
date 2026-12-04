@@ -21,8 +21,10 @@
 | `rexlite/frigate/remove` | `operationId`、`camera` | 背景工作 |
 | `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
 | `rexlite/frigate/webrtc` | `camera`、`offer`（瀏覽器 SDP，含全部 ICE candidates）、`quality`（`main`／`sub`，預設 `sub`）、`talk` | `answer`（go2rtc SDP）、`quality`、`qualities`、`talk`（攝影機接受麥克風聲音） |
+| `rexlite/frigate/recordings` | `camera`、`start`、`end`（Unix 秒，最多 2 天） | `record`（攝影機目前是否錄影）、`periods`（有錄影的時段 start／end；相隔 5 秒內併成一段）、`events`（Frigate 的警報／偵測：start、end（進行中為 `null`）、severity `alert`／`detection`、objects；最多 200 筆）、`days`（有錄影的日期，主機時區，新到舊） |
+| `rexlite/frigate/playback` | `camera`、`offer`（瀏覽器 SDP，同 `webrtc`）、`start`（想看的時間）、`end`（選填，最多 `start` 後 1 小時） | `answer`、`start`（實際開始的時間：含 `start` 那段錄影的開頭）、`end`、`timeline`（`at`、`start`、`end`：回放第 p 秒是 `start + p − at`） |
 | `rexlite/frigate/camera_control` | `camera`、`op`（`move`、`stop`、`goto`、`save_preset`、`remove_preset`、`image`、`clock`、`quality`），依 op：`profile`、`quality`（width、height、fps、bitrate）、`direction`（up／down／left／right／zoom_in／zoom_out）、`speed`（0.1–1）、`seconds`（0.1–2）、`token`、`name`、`image`、`ntp`、`server` | 更新後的區段；`move`／`goto` 附一張移動後的畫面（base64 JPEG）；`quality` 另回 `liveStreams`（改名後的串流名稱，有改才回）、`restarting`（偵測尺寸跟著改，Frigate 背景重啟中） |
-| `rexlite/frigate/configure` | `operationId`、`camera`，以及至少一項：`record`、`detect`、`recordDays`、`eventDays`（0–365）、`objects`（`person`、`car`、`motorcycle`、`bicycle`、`dog`、`cat`，至少一項） | 背景工作 |
+| `rexlite/frigate/configure` | `operationId`、`camera`，以及至少一項：`record`、`detect`、`recordDays`、`eventDays`（0–365）、`objects`（`person`、`car`、`motorcycle`、`bicycle`、`dog`、`cat`，至少一項）、`name`（顯示名稱，1–60 字；`bridgeVersion` 2 起） | 背景工作 |
 | `rexlite/frigate/snapshot` | `camera`、`height`（120–720） | base64 JPEG |
 | `rexlite/frigate/vigi_password` | `camera` 或 `host` | `host`、`username`、`password`、`source`（activate／add／frigate）、`at`；只給管理員查看，例如登入攝影機網頁 |
 | `rexlite/frigate/vigi_info` | `camera` | VIGI OpenAPI：`openapi`（state `ok`／`off`／`auth_failed`／`locked`／`unreachable`／`error`、port、message）、`device`（model、alias、firmware、hardware、mac）、`vigi`、`lpr`、`dayNight`、`video`（main、sub）、`sdCard`（status、total、free、loop）、`plates`（LPR 機型：autoGate、trigger、cameraGate、cameraList、listSync、setupAt、`alarmServer` 的 host、port、path、protocol、lastContact）；不支援的區段為 `null` |
@@ -87,6 +89,16 @@ Frigate 0.16 每次 ffmpeg 重開都會漏掉檔案描述元；攝影機串流�
 - 通話：呼叫攝影機的 ONVIF 語音回傳通道（RTSP backchannel）。Frigate 的 restream 都關閉 backchannel（`#backchannel=0`），通話改用 `<camera>_talk`：主機以 Frigate 設定裡的串流網址（含帳密）向 go2rtc 建立（只在主機內），回傳的 `talk` 表示 go2rtc 的 answer 是否接收音訊（攝影機支援 backchannel）。
 - `quality`（`camera_control`）：ONVIF Media v1 `SetVideoEncoderConfiguration`，送回完整設定、只改解析度／幀率／位元率，`ForcePersistence`。解析度只能選攝影機 `GetVideoEncoderConfigurationOptions` 回報的值。之後串流名稱跟著改；偵測串流改成另一種長寬比時，偵測尺寸也跟著改（見「串流名稱」）。
 
+### recordings／playback（歷史紀錄）
+
+- `status` 的 `bridgeVersion` 為 2 起才有這兩個指令。
+- 錄影清單：`/api/<camera>/recordings` 一定同時帶 `after`、`before`（Frigate 的預設值在它啟動時就固定了）；`/api/review` 不帶 `reviewed`（0.17 的 `reviewed=1` 只列已被標成看過的）；`/api/recordings/summary` 用主機時區。後兩項失敗時，時段照樣回傳。
+- 回放和即時影像一樣，只有 SDP 交換經過雲端。主機每次回放在 go2rtc 建一條串流 `rexlite_playback_<8 碼>_<camera>`，來源是 Frigate 自己的 VOD：`ffmpeg:http://127.0.0.1:5000/vod/<camera>/start/<s>/end/<e>/index.m3u8#input=file#video=copy`。go2rtc 在 Frigate 容器內，nginx 一律在 5000（不論主機發佈成 5050 或 5000）；`#input=file` 是 `-re`，照實際速度播放，影像不重新編碼。
+- VOD 把時段內的錄影首尾相接、跳過沒錄的空檔。Frigate 0.17.1 會把第一段的起點往前對齊到關鍵影格（`get_keyframe_before`），主機看不到關鍵影格在哪，所以回放一律從「含 `start` 那段錄影」的開頭播（最多早一段，約 10 秒；開頭與前一段重疊時再往前），VOD 起點設在那段開頭後 1 毫秒，避開剛好在這一刻結束的前一段。`timeline` 照 Frigate 接片段的方式算（重疊的部分播兩次、最後一段裁到 `end`），平台用它把播放秒數換成時間。
+- 播到最後 go2rtc 會從頭重播：平台要在時間軸結束時停止，或接著開下一段。換時間（點時間軸、前後跳）就是新的回放。
+- 同時最多 4 個回放（每個一個 ffmpeg）；再多回 `frigate_playback_busy`。沒人看的回放串流（go2rtc `consumers` 為空）在下一次回放或每分鐘的檢查時移除。
+- 速度固定 1 倍：go2rtc 的 API 只接受設定檔裡的 ffmpeg 輸入範本，改速度要改 Frigate 的 go2rtc 設定並重啟 Frigate。
+
 ### 串流名稱（`live.streams`）
 
 Frigate 設定的 `cameras.<camera>.live.streams`（{名稱: go2rtc 串流}）就是 Frigate 畫面與 MAX'Is App 顯示的畫質字樣：主機上的 maxis-home-local-api 把它列為每條串流的 `quality`。攝影機的畫質改了（平台、攝影機網頁或 VIGI App），名稱不會自己變；2026-12-02 瑞司智慧台北 VIGI-C540S 主串流改成 1080P，App 仍顯示加入時的 1520P。
@@ -135,7 +147,8 @@ OpenAPI 連不上時（`camera_openapi_off`／`camera_openapi_tls`／`camera_unr
 
 - 只寫有變更的欄位，每個區段（`record`、`detect`、`objects`）各以 `update_topic config/cameras/<camera>/<區段>` 即時套用，不重啟。
 - 例外：開啟錄影（原本關閉）時寫入後重啟 Frigate 並等畫面。ffmpeg 只有在啟動時錄影已開啟才會輸出錄影片段（`frigate/config/camera/camera.py`）；以 Frigate 0.17.1 容器實測，即時開啟後 40 秒沒有任何錄影檔，重啟後立即開始錄影。
-- 寫入後以 `X-Cache-Bypass: 1` 讀回設定：Frigate 的 nginx 會快取 `/api/config` 5 秒。
+- 寫入後以 `X-Cache-Bypass: 1` 讀回設定：Frigate 的 nginx 會快取 `/api/config` 5 秒。略過快取的這次讀取也會更新快取，接著的 `status` 就是新設定（含新名稱）。
+- `name`：顯示名稱（Frigate `friendly_name`，即 `status` 的 `label`），規則同 `add`：連續空白併成一個、去掉前後空白，須為 1–60 字且不含控制字元，否則回 `frigate_invalid_request`「請輸入 1–60 字的攝影機名稱」。沒有攝影機程序讀這個鍵，以 `requires_restart: 0`、不帶 `update_topic` 寫入：Frigate 0.17.1 的 `config/set` 在 `requires_restart` 為 0 時直接換上新的設定，`/api/config` 立即是新名稱，不重啟、錄影不中斷。只改名稱時只有這一次寫入（與目前名稱相同時不寫）；有其他即時變更時先寫名稱；與開啟錄影一起時併入重啟前的那次寫入。工作結果的 `name` 為寫入後 Frigate 的名稱。`status` 的 `bridgeVersion` 為 2 起支援（平台見到 2 才顯示「修改名稱」）。2026-12-04 以 Frigate 0.17.1 容器實測：改名工作 0.5 秒完成，之後未略過快取的 `/api/config` 與 `status` 都是新名稱，Frigate 未重啟、錄影持續。
 - Frigate 的 `/api/stats` 中 `detection_enabled` 不會反映 `/api/config/set` 的即時變更（stats 用的是啟動時的設定物件），以 `/api/config` 為準。
 
 ### 為何加入與移除都重新啟動 Frigate
@@ -149,4 +162,4 @@ Frigate 0.16–0.17（含 0.17.1）的即時新增／移除不可靠，已以 Fr
 
 ## 錯誤碼
 
-`message` 為可直接顯示的繁體中文。`camera_*`：`camera_invalid_request`、`camera_unreachable`、`camera_auth_failed`、`camera_uninitialized`、`camera_weak_password`、`camera_not_vigi`、`camera_already_active`、`camera_activate_failed`、`camera_onvif_failed`、`camera_stream_not_found`、`camera_rtsp_failed`、`camera_discovery_failed`、`camera_openapi_off`、`camera_openapi_failed`、`camera_not_supported`、`camera_no_storage`、`camera_busy`、`camera_locked`、`camera_search_failed`、`camera_web_failed`、`camera_web_unsupported`、`camera_alarm_server_full`、`camera_alarm_server_failed`、`camera_openapi_tls`。`frigate_*`：`frigate_unreachable`、`frigate_unsupported`、`frigate_busy`、`frigate_camera_exists`、`frigate_codec_unsupported`、`frigate_config_rejected`、`frigate_restream_failed`、`frigate_stream_not_running`、`frigate_camera_not_found`、`frigate_job_not_found`、`frigate_snapshot_failed`、`frigate_interrupted`、`frigate_failed`。
+`message` 為可直接顯示的繁體中文。`camera_*`：`camera_invalid_request`、`camera_unreachable`、`camera_auth_failed`、`camera_uninitialized`、`camera_weak_password`、`camera_not_vigi`、`camera_already_active`、`camera_activate_failed`、`camera_onvif_failed`、`camera_stream_not_found`、`camera_rtsp_failed`、`camera_discovery_failed`、`camera_openapi_off`、`camera_openapi_failed`、`camera_not_supported`、`camera_no_storage`、`camera_busy`、`camera_locked`、`camera_search_failed`、`camera_web_failed`、`camera_web_unsupported`、`camera_alarm_server_full`、`camera_alarm_server_failed`、`camera_openapi_tls`。`frigate_*`：`frigate_unreachable`、`frigate_unsupported`、`frigate_busy`、`frigate_camera_exists`、`frigate_codec_unsupported`、`frigate_config_rejected`、`frigate_restream_failed`、`frigate_stream_not_running`、`frigate_camera_not_found`、`frigate_job_not_found`、`frigate_snapshot_failed`、`frigate_no_recordings`、`frigate_playback_failed`、`frigate_playback_busy`、`frigate_interrupted`、`frigate_failed`。
