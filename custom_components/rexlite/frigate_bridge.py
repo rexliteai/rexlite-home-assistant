@@ -502,6 +502,25 @@ class Go2rtcApi:
         if name not in await self.streams():
             raise FrigateError("frigate_restream_failed", "go2rtc 無法建立串流")
 
+    async def stream(self, name: str) -> dict:
+        """One stream's producers and consumers, as go2rtc holds them now.
+
+        A producer lists its ``medias`` only while it is connected, that is
+        while a consumer such as a browser call keeps it open. This only reads
+        go2rtc's state: it never opens a connection to the camera.
+        """
+
+        status, payload = await _send(
+            self.session,
+            "GET",
+            _url(self.base_url, "/api/streams", {"src": name}),
+            seconds=5,
+            service="go2rtc",
+        )
+        if status != 200 or not isinstance(payload, dict):
+            raise FrigateError("frigate_live_failed", "攝影機即時畫面連線失敗")
+        return payload
+
     async def webrtc(self, name: str, offer: str) -> str:
         """go2rtc's SDP answer for a browser offer (non-trickle, candidates inline)."""
 
@@ -2204,7 +2223,11 @@ class FrigateBridge:
             info = await control.info()
             # Also catches 畫質 changed on the camera's own page or app.
             await self._name_live_streams(api, raw, camera, control, info["quality"])
-            return {"camera": camera, **info}
+            # Whether 通話 reaches the camera is known only once someone calls
+            # (``webrtc``'s ``talk``): the hub opens no camera connection just
+            # to ask. ONVIF's list of audio outputs is not used either: the
+            # VIGI C540V has a speaker yet lists none, so 0.1.69 said False.
+            return {"camera": camera, **info, "speaker": None}
 
     def _busy(self) -> bool:
         """A camera job runs; it may be rewriting or restarting Frigate."""
@@ -2398,6 +2421,8 @@ class FrigateBridge:
         Talking needs the camera's ONVIF audio backchannel, which the
         Frigate restreams switch off (``#backchannel=0``), so it uses a
         separate ``<camera>_talk`` restream that go2rtc opens on demand.
+        ``talk`` says whether that restream's camera offers the backchannel:
+        go2rtc answers ``sendrecv`` audio either way.
         """
 
         camera = str(msg.get("camera") or "")
@@ -2426,9 +2451,23 @@ class FrigateBridge:
             "camera": camera,
             "quality": quality,
             "qualities": sorted(sources, key=("main", "sub").index),
-            "talk": talk and accepts_audio(answer),
+            "talk": talk and await self._takes_sound(name, answer),
             "answer": answer,
         }
+
+    async def _takes_sound(self, name: str, answer: str) -> bool:
+        """After a talk offer: whether the camera can take the microphone.
+
+        go2rtc has connected the restream's camera for this call, so its
+        producer lists the backchannel if there is one. When go2rtc cannot
+        say, the answer decides, as before 0.1.70.
+        """
+
+        with contextlib.suppress(FrigateError):
+            found = backchannel(await self.go2rtc.stream(name))
+            if found is not None:
+                return found
+        return accepts_audio(answer)
 
     # Recordings and playback (歷史紀錄) ---------------------------------------
 
@@ -3193,8 +3232,32 @@ def settings_patch(camera: dict, changes: dict) -> dict:
     return sections
 
 
+def backchannel(stream: Any) -> bool | None:
+    """Whether a go2rtc stream's camera takes sound (its audio backchannel).
+
+    A connected producer lists its medias as "kind, direction, codecs"; the
+    camera's ONVIF backchannel is the audio it lists as ``sendonly``. None
+    when no producer is connected, so go2rtc knows nothing yet.
+    """
+
+    medias: list[str] = []
+    producers = stream.get("producers") if isinstance(stream, dict) else None
+    for producer in producers if isinstance(producers, list) else []:
+        listed = producer.get("medias") if isinstance(producer, dict) else None
+        if isinstance(listed, list):
+            medias += [str(media).replace(" ", "") for media in listed]
+    if not medias:
+        return None
+    return any(media.startswith("audio,sendonly") for media in medias)
+
+
 def accepts_audio(answer: str) -> bool:
-    """Whether go2rtc will take the browser's microphone (a camera backchannel)."""
+    """Whether go2rtc's answer takes the browser's microphone at all.
+
+    go2rtc answers that way whenever the browser offers its microphone,
+    backchannel or not, so this is only the fallback for when go2rtc cannot
+    list the camera's medias (see ``backchannel``).
+    """
 
     sections = answer.split("\nm=")
     for section in sections[1:]:
