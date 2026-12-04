@@ -41,16 +41,6 @@ SCHEMA_NS = "http://www.onvif.org/ver10/schema"
 # Taiwan's national time service; cameras elsewhere can still use any server.
 DEFAULT_NTP = "time.stdtime.gov.tw"
 MAX_PRESETS = 64
-# Asking for the speaker adds one ONVIF call to camera_info; keep it short.
-SPEAKER_SECONDS = 3.0
-# Faults that mean "no audio output here" (ter:ActionNotSupported,
-# ter:AudioOutputNotSupported, "Action Not Implemented", ...).
-_UNSUPPORTED_FAULTS = (
-    "notsupported",
-    "not supported",
-    "notimplemented",
-    "not implemented",
-)
 IMAGE_FIELDS = (
     # (result key, ONVIF element); ImagingSettings20 puts IrCutFilter between
     # Contrast and Sharpness.
@@ -614,28 +604,6 @@ class CameraControl:
             self.client.device_url, f"{DEVICE_NS}/SetSystemDateAndTime", body
         )
 
-    # Audio -----------------------------------------------------------------
-
-    async def speaker(self) -> bool | None:
-        """Whether the camera has a speaker, so the platform can hide 通話.
-
-        ONVIF Media ``GetAudioOutputs``: True when it lists an audio output,
-        False when it lists none or the camera says audio outputs are not
-        supported, None when it cannot tell (no answer in time, any other
-        failure). Only a call tells for sure whether talk works.
-        """
-
-        try:
-            async with asyncio.timeout(SPEAKER_SECONDS):
-                root = await self._call("Media", MEDIA_NS, "GetAudioOutputs", "")
-        except TimeoutError:
-            return None
-        except CameraError as err:
-            if any(marker in err.fault for marker in _UNSUPPORTED_FAULTS):
-                return False
-            return None
-        return any(_local(element.tag) == "AudioOutputs" for element in root.iter())
-
     # Everything at once ----------------------------------------------------
 
     async def info(self) -> dict:
@@ -649,12 +617,10 @@ class CameraControl:
             "ptz": None,
             "image": None,
             "clock": None,
-            "speaker": None,
         }
         if "Media" in self.urls:
             with contextlib.suppress(CameraError):
                 result["quality"] = await self.quality() or None
-            result["speaker"] = await self.speaker()
         if "PTZ" in self.urls and self.profile:
             ptz: dict[str, Any] = {}
             with contextlib.suppress(CameraError):

@@ -12,7 +12,6 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import yaml
@@ -117,18 +116,6 @@ class Response:
         )
 
 
-class Slow(Response):
-    """A reply that arrives after the hub stopped waiting for it."""
-
-    def __init__(self, reply: Response, seconds: float = 1.0):
-        super().__init__(reply.status, reply.payload, reply.headers)
-        self.seconds = seconds
-
-    async def __aenter__(self):
-        await asyncio.sleep(self.seconds)
-        return self
-
-
 class Site:
     """A VIGI-like ONVIF camera (port 2020) and the hub's Frigate (5050)."""
 
@@ -151,11 +138,17 @@ class Site:
             {"w": 640, "h": 360, "fps": 15, "kbps": 512},
         ]
         self.go2rtc: dict[str, str] = {}
+        # Restreams go2rtc keeps connected for a call: it lists their medias.
+        self.connected: set[str] = set()
         self.offers: list[tuple[str, str]] = []
+        self.probes: list[str] = []
+        # The camera's RTSP offers an ONVIF audio backchannel (it takes sound).
         self.backchannel = True
-        # GetAudioOutputs: tokens, or "unsupported" / "error" / "slow"; None is
-        # a camera without the action at all.
-        self.audio_outputs: list[str] | str | None = None
+        # go2rtc's probe: "ok", "refused" (the camera does not answer, go2rtc
+        # says 500) or "timeout" (go2rtc does not answer in time).
+        self.rtsp = "ok"
+        # False: go2rtc lists no medias, as when the call's camera is gone.
+        self.listing = True
         self.ntp = ""
         # Frigate's config/set: (query keys and values in order, JSON body).
         self.config_sets: list[tuple[list[tuple[str, str]], dict]] = []
@@ -186,19 +179,34 @@ class Site:
             if method == "PUT":
                 self.go2rtc[unquote(query["name"])] = unquote(query["src"])
                 return Response(200, "")
+            if method == "GET" and "src" not in query:
+                return Response(
+                    200, json.dumps({n: self.stream(n) for n in self.go2rtc})
+                )
             if method == "GET":
-                return Response(200, json.dumps({n: {} for n in self.go2rtc}))
+                name = unquote(query["src"])
+                if name not in self.go2rtc:
+                    return Response(404, "")
+                if "video" not in query:
+                    return Response(200, json.dumps(self.stream(name)))
+                # go2rtc's probe connects the camera before it answers.
+                self.probes.append(name)
+                if self.rtsp == "timeout":
+                    raise TimeoutError
+                if self.rtsp == "refused":
+                    return Response(
+                        500, "streams: dial tcp 192.168.2.170:554: connection refused"
+                    )
+                return Response(200, json.dumps(self.stream(name, probing=True)))
             if method == "POST" and parts.path == "/api/webrtc":
                 name = unquote(query["src"])
                 self.offers.append((name, kwargs["json"]["sdp"]))
-                audio = (
-                    "a=sendrecv"
-                    if name.endswith("_talk") and self.backchannel
-                    else "a=sendonly"
-                )
+                self.connected.add(name)
+                # As the real go2rtc: a browser microphone is answered sendrecv
+                # whether or not the camera has a backchannel.
                 answer = (
                     "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n"
-                    f"m=audio 9 UDP/TLS/RTP/SAVPF 0\r\n{audio}\r\n"
+                    "m=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=sendrecv\r\n"
                 )
                 return Response(200, json.dumps({"type": "answer", "sdp": answer}))
             return Response(404, "")
@@ -229,6 +237,20 @@ class Site:
 
     def reply(self, inner: str):
         return Response(200, ENVELOPE.format(inner))
+
+    def stream(self, name: str, *, probing: bool = False) -> dict:
+        """go2rtc's JSON for a restream: medias only while it is connected."""
+
+        source = self.go2rtc[name]
+        if not self.listing or not (probing or name in self.connected):
+            return {"producers": [{"url": source}], "consumers": None}
+        medias = ["video, recvonly, H264", "audio, recvonly, PCMA/8000"]
+        # go2rtc asks for the backchannel unless the source turns it off.
+        if self.backchannel and "#" not in source:
+            medias.append("audio, sendonly, PCMA/8000")
+        producer = {"id": 7, "format_name": "rtsp", "url": source, "medias": medias}
+        consumer = {"format_name": "probe" if probing else "webrtc"}
+        return {"producers": [producer], "consumers": [consumer]}
 
     def config_set(self, query: str, body: dict):
         """Frigate's ``PUT /api/config/set`` on the YAML file, in its order.
@@ -428,34 +450,6 @@ class Site:
         self.clock_mode = re.search(r"DateTimeType>([^<]+)<", body).group(1)
         return self.reply("<tds:SetSystemDateAndTimeResponse/>")
 
-    def on_GetAudioOutputs(self, _body):
-        if self.audio_outputs is None:
-            return Response(
-                400, ENVELOPE.format("<s:Fault>ActionNotSupported</s:Fault>")
-            )
-        if self.audio_outputs == "unsupported":
-            # SOAP 1.2, as the ONVIF Media specification words it.
-            return Response(
-                500,
-                ENVELOPE.format(
-                    "<s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode>"
-                    "<s:Value>ter:ActionNotSupported</s:Value><s:Subcode>"
-                    "<s:Value>ter:AudioOutputNotSupported</s:Value></s:Subcode>"
-                    '</s:Subcode></s:Code><s:Reason><s:Text xml:lang="en">'
-                    "Audio outputs are not supported</s:Text></s:Reason></s:Fault>"
-                ),
-            )
-        if self.audio_outputs == "error":
-            return Response(500, ENVELOPE.format("<s:Fault>Internal error</s:Fault>"))
-        if self.audio_outputs == "slow":
-            return Slow(self.reply("<trt:GetAudioOutputsResponse/>"))
-        outputs = "".join(
-            f'<trt:AudioOutputs token="{token}"/>' for token in self.audio_outputs
-        )
-        return self.reply(
-            f"<trt:GetAudioOutputsResponse>{outputs}</trt:GetAudioOutputsResponse>"
-        )
-
 
 def bridge(site: Site):
     async def sleep(_seconds):
@@ -529,33 +523,51 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(info["image"])
         self.assertIsNotNone(info["ptz"])
 
-    async def test_info_says_whether_the_camera_has_a_speaker(self):
+    async def test_info_says_whether_talk_reaches_the_camera(self):
         site = Site()
-        site.audio_outputs = ["AudioOutput_1"]
         info = await bridge(site).camera_info({"camera": CAMERA})
         self.assertIs(info["speaker"], True)
-        self.assertIn("GetAudioOutputs", [name for name, _body in site.actions])
-        # None listed, or the camera says it has none: the platform hides 通話.
-        for answer in ([], "unsupported", None):
-            with self.subTest(answer=answer):
-                site.audio_outputs = answer
+        # Asked through the restream 通話 uses, made on the sub stream with the
+        # backchannel left on. go2rtc's reply carries the camera URL; the
+        # result does not.
+        self.assertEqual(site.probes, [f"{CAMERA}_talk"])
+        source = site.go2rtc[f"{CAMERA}_talk"]
+        self.assertTrue(source.endswith("/stream2"))
+        self.assertNotIn("#", source)
+        self.assertNotIn(PASSWORD, json.dumps(info, ensure_ascii=False))
+        self.assertNotIn("s3cret", json.dumps(info))
+        # Not ONVIF's audio outputs: the VIGI C540V lists none, speaker and all.
+        self.assertNotIn("GetAudioOutputs", [name for name, _body in site.actions])
+        site.backchannel = False
+        info = await bridge(site).camera_info({"camera": CAMERA})
+        self.assertIs(info["speaker"], False)
+
+    async def test_speaker_is_unknown_when_go2rtc_cannot_tell(self):
+        for rtsp in ("refused", "timeout"):
+            with self.subTest(rtsp=rtsp):
+                site = Site()
+                site.rtsp = rtsp
                 info = await bridge(site).camera_info({"camera": CAMERA})
-                self.assertIs(info["speaker"], False)
-        # Any other failure: unknown, so the platform still offers 通話.
-        site.audio_outputs = "error"
+                self.assertIsNone(info["speaker"])
+                # The camera's own settings still answer.
+                self.assertIsNotNone(info["ptz"])
+                self.assertIsNotNone(info["clock"])
+        # A camera without a go2rtc restream has nothing to ask through.
+        site = Site()
+        site.raw = "cameras:" + RAW.split("cameras:", 1)[1]
         info = await bridge(site).camera_info({"camera": CAMERA})
         self.assertIsNone(info["speaker"])
-        self.assertIsNotNone(info["clock"])
+        self.assertEqual((site.probes, site.go2rtc), ([], {}))
 
-    async def test_a_camera_slow_to_list_its_audio_outputs_is_unknown(self):
+    async def test_a_talk_restream_in_use_is_asked_as_it_is(self):
         site = Site()
-        site.audio_outputs = "slow"
-        with patch.object(control_module, "SPEAKER_SECONDS", 0.05):
-            info = await bridge(site).camera_info({"camera": CAMERA})
-        self.assertIsNone(info["speaker"])
-        # The rest of camera_info still answers.
-        self.assertIsNotNone(info["ptz"])
-        self.assertIsNotNone(info["clock"])
+        b = bridge(site)
+        offer = {"camera": CAMERA, "offer": "v=0", "quality": "main", "talk": True}
+        self.assertTrue((await b.webrtc(offer))["talk"])
+        info = await b.camera_info({"camera": CAMERA})
+        self.assertIs(info["speaker"], True)
+        # Not made again on the sub stream under the call.
+        self.assertTrue(site.go2rtc[f"{CAMERA}_talk"].endswith("/stream1"))
 
     async def test_move_stops_and_returns_a_frame(self):
         site = Site()
@@ -681,12 +693,35 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(source.endswith("/stream2"))
         self.assertNotIn("#", source)
         self.assertNotIn(PASSWORD, json.dumps(talk))
+        # go2rtc still answers sendrecv; the camera it connected has no
+        # backchannel, so the microphone would go nowhere.
         site.backchannel = False
-        self.assertFalse(
-            (await b.webrtc({"camera": CAMERA, "offer": "v=0", "talk": True}))["talk"]
-        )
+        no_talk = await b.webrtc({"camera": CAMERA, "offer": "v=0", "talk": True})
+        self.assertIn("a=sendrecv", no_talk["answer"])
+        self.assertFalse(no_talk["talk"])
         with self.assertRaises(bridge_module.FrigateError):
             await b.webrtc({"camera": CAMERA, "offer": "nope"})
+
+    async def test_talk_falls_back_to_the_answer_when_go2rtc_lists_nothing(self):
+        site = Site()
+        site.backchannel = False
+        site.listing = False
+        offer = {"camera": CAMERA, "offer": "v=0", "talk": True}
+        self.assertTrue((await bridge(site).webrtc(offer))["talk"])
+
+    def test_backchannel_from_go2rtc_medias(self):
+        backchannel = bridge_module.backchannel
+        video = "video, recvonly, H264"
+        self.assertTrue(
+            backchannel({"producers": [{"medias": [video, "audio, sendonly, PCMA"]}]})
+        )
+        self.assertFalse(
+            backchannel({"producers": [{"medias": [video, "audio, recvonly, PCMA"]}]})
+        )
+        # Not connected, or not go2rtc's shape: nothing is known.
+        for stream in ({"producers": [{"url": "rtsp://cam"}]}, {"producers": None}, {}):
+            self.assertIsNone(backchannel(stream))
+        self.assertIsNone(backchannel(None))
 
     async def test_changed_password(self):
         site = Site(password="changed")
