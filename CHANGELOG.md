@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.70
+
+- **修正：0.1.69 把攝影機誤判為沒有喇叭，平台因此不顯示「通話」。**
+  - 0.1.69 以 ONVIF `GetAudioOutputs` 判斷：南港展覽館的 VIGI C540V 有喇叭，卻沒列出任何音訊輸出，主機回 `false`。
+  - 現在 `camera_info` 的 `speaker` 一律為 `null`（不確定）。主機不事先判斷，也不會為此另外連攝影機。
+  - 平台照樣顯示「通話」，按下時由 `webrtc` 的 `talk` 回答能不能通。
+- **修正：`webrtc` 的 `talk` 以前一律為 `true`。**
+  - 瀏覽器送出麥克風時，不論攝影機有沒有回傳通道，go2rtc 都答 `sendrecv`（2026-12-04 南港六台攝影機皆如此），而主機只看 answer。
+  - 現在交換完成後，主機看 go2rtc 為這次通話連上的攝影機有沒有回傳通道（`audio, sendonly`）。這只讀 go2rtc 的狀態，不另外連攝影機。
+  - go2rtc 列不出來時，才看 answer。
+- 移除 0.1.69 為 `speaker` 加的 ONVIF `GetAudioOutputs` 與 `CameraError.fault`。
+- 測試：
+  - 測試替身的 go2rtc 改成和真的一樣：不論有沒有回傳通道都答 `sendrecv`；`/api/streams` 只在通話連線中列出媒體。
+  - 新增的案例：`camera_info` 不 probe、不建 `<camera>_talk`；通話時有回傳通道、沒有回傳通道；`talk` 的備援。
+
 ## 0.1.69
 
 - **新功能：運營平台「歷史紀錄」可以看 Frigate 的錄影。** 兩個新指令（`bridgeVersion` 2）：

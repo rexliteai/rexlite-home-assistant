@@ -19,8 +19,8 @@
 | `rexlite/frigate/add` | `operationId`（UUID v4）、`name`、`host`、`main`、`sub`、帳密、`mainWidth/Height`、`subWidth/Height`、`record`、`detect`、`ptz`、`onvifPort` | 背景工作 |
 | `rexlite/frigate/job` | `jobId` | 背景工作 |
 | `rexlite/frigate/remove` | `operationId`、`camera` | 背景工作 |
-| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）、`speaker`（有沒有喇叭：`true`／`false`／`null` 不確定）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
-| `rexlite/frigate/webrtc` | `camera`、`offer`（瀏覽器 SDP，含全部 ICE candidates）、`quality`（`main`／`sub`，預設 `sub`）、`talk` | `answer`（go2rtc SDP）、`quality`、`qualities`、`talk`（攝影機接受麥克風聲音） |
+| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）、`speaker`（0.1.70 起一律 `null`：能不能通話在按「通話」時由 webrtc 的 `talk` 回答）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
+| `rexlite/frigate/webrtc` | `camera`、`offer`（瀏覽器 SDP，含全部 ICE candidates）、`quality`（`main`／`sub`，預設 `sub`）、`talk` | `answer`（go2rtc SDP）、`quality`、`qualities`、`talk`（攝影機有語音回傳通道，收得到麥克風聲音） |
 | `rexlite/frigate/recordings` | `camera`、`start`、`end`（Unix 秒，最多 2 天） | `record`（攝影機目前是否錄影）、`periods`（有錄影的時段 start／end；相隔 5 秒內併成一段）、`events`（Frigate 的警報／偵測：start、end（進行中為 `null`）、severity `alert`／`detection`、objects；最多 200 筆）、`days`（有錄影的日期，主機時區，新到舊） |
 | `rexlite/frigate/playback` | `camera`、`offer`（瀏覽器 SDP，同 `webrtc`）、`start`（想看的時間）、`end`（選填，最多 `start` 後 1 小時） | `answer`、`start`（實際開始的時間：含 `start` 那段錄影的開頭）、`end`、`timeline`（`at`、`start`、`end`：回放第 p 秒是 `start + p − at`） |
 | `rexlite/frigate/camera_control` | `camera`、`op`（`move`、`stop`、`goto`、`save_preset`、`remove_preset`、`image`、`clock`、`quality`），依 op：`profile`、`quality`（width、height、fps、bitrate）、`direction`（up／down／left／right／zoom_in／zoom_out）、`speed`（0.1–1）、`seconds`（0.1–2）、`token`、`name`、`image`、`ntp`、`server` | 更新後的區段；`move`／`goto` 附一張移動後的畫面（base64 JPEG）；`quality` 另回 `liveStreams`（改名後的串流名稱，有改才回）、`restarting`（偵測尺寸跟著改，Frigate 背景重啟中） |
@@ -81,13 +81,17 @@ Frigate 0.16 每次 ffmpeg 重開都會漏掉檔案描述元；攝影機串流�
 - `save_preset` 不帶 `token` 為新增，帶 `token` 為覆寫（目前位置＋新名稱）。
 - `image`：`SetImagingSettings`（`ForcePersistence`），欄位依 ONVIF 順序；`irCut` 為日夜模式：`AUTO`、`ON`（彩色）、`OFF`（黑白／紅外線）。
 - `clock`：`ntp: true` 寫入 NTP 伺服器（預設 `time.stdtime.gov.tw`）並改為 NTP 校時；`false` 以主機時間手動對時。兩者都寫入主機時區。
-- `speaker`（0.1.69 起）：ONVIF Media `GetAudioOutputs`，最多等 3 秒。列出音訊輸出為 `true`；沒有任何輸出，或回「不支援」的 fault（`ter:ActionNotSupported`、`ter:AudioOutputNotSupported`、Not Implemented 之類）為 `false`；逾時或其他錯誤為 `null`。平台見到 `false` 不顯示「通話」，`null` 照樣顯示；實際通話時的 `talk`（見 webrtc）才是準的，以它為準。
+- `speaker`（0.1.70 起）：一律 `null`（不確定）。能不能通話只在按「通話」時判斷（見 webrtc 的 `talk`），主機不會為了這個另外連攝影機。平台見到 `null` 照樣顯示「通話」。
+  - 0.1.69 用 ONVIF Media `GetAudioOutputs` 判斷，結果不準：南港的 VIGI C540V 有喇叭，卻沒列出任何音訊輸出，主機回 `false`，平台因此不顯示「通話」。已不使用。
 
 ### webrtc（即時影像與通話）
 
 - 只有這一次 SDP 交換經過雲端；影像與聲音由瀏覽器直連主機的 go2rtc（點對點），找不到直連路徑時才經平台的 TURN 轉送。瀏覽器應等 ICE 收集完成再送出 offer（非 trickle）。
 - 預設子串流，雲端流量最低；`main` 為主串流。
-- 通話：呼叫攝影機的 ONVIF 語音回傳通道（RTSP backchannel）。Frigate 的 restream 都關閉 backchannel（`#backchannel=0`），通話改用 `<camera>_talk`：主機以 Frigate 設定裡的串流網址（含帳密）向 go2rtc 建立（只在主機內），回傳的 `talk` 表示 go2rtc 的 answer 是否接收音訊（攝影機支援 backchannel）。
+- 通話：呼叫攝影機的 ONVIF 語音回傳通道（RTSP backchannel）。Frigate 的 restream 都關閉 backchannel（`#backchannel=0`），通話改用 `<camera>_talk`：主機以 Frigate 設定裡的串流網址（含帳密）向 go2rtc 建立（只在主機內）。回傳的 `talk` 判斷方式：
+  - 交換完成時，go2rtc 已為這次通話連上攝影機。主機讀 go2rtc 目前的狀態（`GET /api/streams?src=<camera>_talk`，不帶 probe 參數，不會另外連攝影機），看列出的媒體有沒有 `audio, sendonly`（回傳通道）。
+  - go2rtc 列不出來時，才看 answer 是否接收音訊。
+  - 只看 answer 不準：瀏覽器送出麥克風時，不論攝影機有沒有回傳通道，go2rtc 都答 `sendrecv`（2026-12-04 南港六台攝影機，連關閉 backchannel 的 restream 也一樣）。所以 0.1.69 以前的 `talk` 一律為 `true`。
 - `quality`（`camera_control`）：ONVIF Media v1 `SetVideoEncoderConfiguration`，送回完整設定、只改解析度／幀率／位元率，`ForcePersistence`。解析度只能選攝影機 `GetVideoEncoderConfigurationOptions` 回報的值。之後串流名稱跟著改；偵測串流改成另一種長寬比時，偵測尺寸也跟著改（見「串流名稱」）。
 
 ### recordings／playback（歷史紀錄）
