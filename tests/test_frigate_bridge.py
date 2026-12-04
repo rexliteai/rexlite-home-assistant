@@ -130,6 +130,13 @@ class Frigate:
         self.config_sets: list[dict] = []
         self.restarts = 0
         self.restarting = 0
+        # 歷史紀錄: recordings per camera, review items, the day summary.
+        self.recordings: dict[str, list[dict]] = {}
+        self.reviews: list[dict] = []
+        self.summary: dict = {}
+        self.review_down = False
+        self.webrtc_down = False
+        self.offers: list[tuple[str, str]] = []
 
     def request(self, method: str, url, **kwargs):
         parts = urlsplit(str(url))
@@ -142,7 +149,7 @@ class Frigate:
         ):
             raise OSError("connection refused")
         if parts.port == 1984:
-            return self.go2rtc_api(method, query)
+            return self.go2rtc_api(method, parts.path, query, kwargs)
         if self.restarting:
             self.restarting -= 1
             raise OSError("frigate restarting")
@@ -199,9 +206,33 @@ class Frigate:
                     }
                 ],
             )
+        if method == "GET" and path.endswith("/recordings"):
+            # Frigate's defaults are fixed when it starts: the bridge sends both.
+            after, before = float(query["after"]), float(query["before"])
+            return Response(
+                200,
+                [
+                    r
+                    for r in self.recordings.get(path.split("/")[2], [])
+                    if r["end_time"] >= after and r["start_time"] <= before
+                ],
+            )
+        if (method, path) == ("GET", "/api/review"):
+            if self.review_down:
+                return Response(500, "")
+            return Response(200, self.reviews)
+        if (method, path) == ("GET", "/api/recordings/summary"):
+            return Response(200, self.summary)
         return Response(404, {"detail": "Not Found"})
 
-    def go2rtc_api(self, method: str, query: dict):
+    def go2rtc_api(self, method: str, path: str, query: dict, kwargs: dict):
+        if (method, path) == ("POST", "/api/webrtc"):
+            if self.webrtc_down or query["src"] not in self.go2rtc:
+                return Response(500, "")
+            self.offers.append((query["src"], kwargs["json"]["sdp"]))
+            # go2rtc adds the viewer as it answers.
+            self.go2rtc[query["src"]]["consumers"] = [{"id": len(self.offers)}]
+            return Response(200, {"type": "answer", "sdp": "v=0\r\nanswer"})
         if method == "GET":
             return Response(200, self.go2rtc)
         if method == "PUT":
@@ -846,6 +877,71 @@ class ConfigureTests(unittest.IsolatedAsyncioTestCase):
             (job["result"]["restarted"], job["result"]["fps"]), (True, 5.0)
         )
 
+    def test_names_follow_the_add_rules(self):
+        self.assertEqual(
+            m.settings_request({"name": "  大廳 \t 入口\n"}), {"name": "大廳 入口"}
+        )
+        self.assertEqual(m.settings_request({"name": "大" * 60}), {"name": "大" * 60})
+        for name in ("", "   ", "大" * 61, "大廳\x00入口", "大廳\x1b入口"):
+            with self.assertRaises(m.FrigateError) as caught:
+                m.settings_request({"name": name})
+            self.assertEqual(
+                (caught.exception.code, caught.exception.message),
+                ("frigate_invalid_request", "請輸入 1–60 字的攝影機名稱"),
+            )
+
+    async def test_a_rename_applies_at_once(self):
+        # No camera process reads friendly_name: no update topic, no restart.
+        frigate = Frigate()
+        job = await self.configure(frigate, name=" 大廳  入口 ")
+        self.assertEqual(job["state"], "completed", job["error"])
+        self.assertEqual(
+            frigate.config_sets,
+            [
+                {
+                    "requires_restart": 0,
+                    "config_data": {
+                        "cameras": {CAMERA: {"friendly_name": "大廳 入口"}}
+                    },
+                }
+            ],
+        )
+        self.assertEqual(frigate.restarts, 0)
+        self.assertEqual(
+            (job["result"]["name"], job["result"]["restarted"]), ("大廳 入口", False)
+        )
+        status = await bridge(frigate).status()
+        self.assertEqual(status["cameras"][0]["label"], "大廳 入口")
+        # The same name writes nothing; with other changes it goes first.
+        await self.configure(frigate, name="大廳 入口")
+        self.assertEqual(len(frigate.config_sets), 1)
+        await self.configure(frigate, name="大門", detect=False)
+        rename, detect = frigate.config_sets[1:]
+        self.assertEqual(
+            (rename["requires_restart"], rename.get("update_topic")), (0, None)
+        )
+        self.assertEqual(detect["update_topic"], f"config/cameras/{CAMERA}/detect")
+        self.assertEqual(frigate.restarts, 0)
+
+    async def test_recording_on_and_a_rename_restart_once(self):
+        frigate = Frigate()
+        frigate.config["cameras"][CAMERA]["record"]["enabled"] = False
+        job = await self.configure(frigate, record=True, name="大廳")
+        self.assertEqual(job["state"], "completed", job["error"])
+        self.assertEqual(frigate.restarts, 1)
+        (written,) = frigate.config_sets
+        self.assertEqual(written["requires_restart"], 1)
+        self.assertNotIn("update_topic", written)
+        self.assertEqual(
+            written["config_data"],
+            {
+                "cameras": {
+                    CAMERA: {"record": {"enabled": True}, "friendly_name": "大廳"}
+                }
+            },
+        )
+        self.assertEqual(job["result"]["name"], "大廳")
+
     async def test_legacy_retain_key(self):
         frigate = Frigate()
         frigate.config["cameras"][CAMERA]["record"]["retain"] = {"days": 0}
@@ -873,6 +969,7 @@ class ConfigureTests(unittest.IsolatedAsyncioTestCase):
             {"recordDays": 400},
             {"objects": []},
             {"objects": ["unicorn"]},
+            {"name": " "},
         ):
             with self.assertRaises(m.FrigateError) as caught:
                 await b.start_configure(
@@ -1139,6 +1236,262 @@ class CaptureWatchTests(unittest.IsolatedAsyncioTestCase):
         await self.tick(b, 0)
         self.assertIsNone(await self.tick(b, m.STALL_SECONDS - 1))
         self.assertEqual(await self.tick(b, 1), self.CAMERA)
+
+
+CAMERA = "m6d459e1198784b8fa0eec25491d50018"
+T0 = 1_796_000_000
+OFFER = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n"
+# 10 s recordings: three in a row, a gap, then two that overlap (Frigate
+# restarted) and one more.
+RECORDINGS = [
+    {"start_time": T0 + s, "end_time": T0 + e, "duration": float(e - s)}
+    for s, e in ((0, 10), (10, 20), (20, 30), (100, 110), (108, 118), (118, 128))
+]
+SEGMENTS = m.recording_segments(RECORDINGS)
+
+
+def recorded() -> Frigate:
+    frigate = Frigate()
+    frigate.recordings[CAMERA] = copy.deepcopy(RECORDINGS)
+    return frigate
+
+
+def queries(frigate: Frigate, path: str) -> list[dict]:
+    return [
+        parse_qs(urlsplit(url).query)
+        for _method, url, _kwargs in frigate.calls
+        if urlsplit(url).path == path
+    ]
+
+
+class RecordingHelperTests(unittest.TestCase):
+    def test_periods_join_recordings_and_skip_gaps(self):
+        self.assertEqual(
+            m.recording_periods(SEGMENTS, T0 + 5, T0 + 125),
+            [
+                {"start": T0 + 5, "end": T0 + 30},
+                {"start": T0 + 98, "end": T0 + 125},
+            ],
+        )
+
+    def test_playback_starts_where_frigate_cuts_no_recording(self):
+        start = m.playback_start
+        self.assertEqual(start(SEGMENTS, T0 + 15), T0 + 10)
+        # In a gap: the next recording.
+        self.assertEqual(start(SEGMENTS, T0 + 50), T0 + 100)
+        # Inside two overlapping recordings, or the later one only: the first
+        # of them, whose start no recording overlaps.
+        self.assertEqual(start(SEGMENTS, T0 + 109), T0 + 100)
+        self.assertEqual(start(SEGMENTS, T0 + 115), T0 + 100)
+        self.assertIsNone(start(SEGMENTS, T0 + 200))
+
+    def test_timeline_follows_frigates_vod(self):
+        # Back to back: the gap skipped, the last recording cut at the end.
+        # The recording that overlaps the next one holds the two seconds
+        # before its start time (its video ends where the next one begins).
+        self.assertEqual(
+            m.playback_timeline(SEGMENTS, T0 + 10, T0 + 125),
+            [
+                {"at": 0, "start": T0 + 10, "end": T0 + 30},
+                {"at": 20, "start": T0 + 98, "end": T0 + 125},
+            ],
+        )
+
+    def test_events_and_days(self):
+        events = m.review_events(
+            [
+                {
+                    "start_time": T0 + 105.4,
+                    "end_time": T0 + 112.2,
+                    "severity": "alert",
+                    "data": {"objects": ["person", "car", "person"]},
+                },
+                {"start_time": T0 + 20.5, "end_time": None, "severity": "detection"},
+                {"start_time": "later"},
+            ]
+        )
+        self.assertEqual(
+            events,
+            [
+                {"start": T0 + 20, "end": None, "severity": "detection", "objects": []},
+                {
+                    "start": T0 + 105,
+                    "end": T0 + 113,
+                    "severity": "alert",
+                    "objects": ["car", "person"],
+                },
+            ],
+        )
+        self.assertEqual(
+            m.recording_days(
+                {"2026-12-03": True, "2026-12-04": True, "2026-12-01": False, "x": 1}
+            ),
+            ["2026-12-04", "2026-12-03"],
+        )
+        self.assertEqual(
+            m.recording_days([{"day": "2026-12-02"}, {"day": None}]), ["2026-12-02"]
+        )
+
+
+class RecordingsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_periods_events_and_days(self):
+        frigate = recorded()
+        frigate.reviews = [
+            {
+                "camera": CAMERA,
+                "start_time": T0 + 105.4,
+                "end_time": T0 + 112.2,
+                "severity": "alert",
+                "data": {"objects": ["person"]},
+            }
+        ]
+        frigate.summary = {"2026-12-04": True}
+        b = bridge(frigate)
+        b.time_zone = lambda: "Asia/Taipei"
+        result = await b.recordings({"camera": CAMERA, "start": T0, "end": T0 + 86400})
+        self.assertEqual(
+            result,
+            {
+                "camera": CAMERA,
+                "record": True,
+                "start": T0,
+                "end": T0 + 86400,
+                "periods": [
+                    {"start": T0, "end": T0 + 30},
+                    {"start": T0 + 98, "end": T0 + 128},
+                ],
+                "events": [
+                    {
+                        "start": T0 + 105,
+                        "end": T0 + 113,
+                        "severity": "alert",
+                        "objects": ["person"],
+                    }
+                ],
+                "days": ["2026-12-04"],
+            },
+        )
+        self.assertEqual(
+            queries(frigate, f"/api/{CAMERA}/recordings"),
+            [{"after": [str(T0)], "before": [str(T0 + 86400)]}],
+        )
+        # Every review item, seen or not.
+        [review] = queries(frigate, "/api/review")
+        self.assertEqual(review["cameras"], [CAMERA])
+        self.assertNotIn("reviewed", review)
+        self.assertEqual(
+            queries(frigate, "/api/recordings/summary"),
+            [{"timezone": ["Asia/Taipei"], "cameras": [CAMERA]}],
+        )
+
+    async def test_the_timeline_shows_without_events(self):
+        frigate = recorded()
+        frigate.review_down = True
+        result = await bridge(frigate).recordings(
+            {"camera": CAMERA, "start": T0, "end": T0 + 10 * 86400}
+        )
+        self.assertEqual(result["events"], [])
+        self.assertEqual(len(result["periods"]), 2)
+        # Two days at most.
+        self.assertEqual(result["end"], T0 + 2 * 86400)
+
+    async def test_unknown_camera_and_bad_requests(self):
+        b = bridge(recorded())
+        window = {"start": T0, "end": T0 + 60}
+        backwards = {"start": T0 + 60, "end": T0}
+        for msg, code in (
+            ({"camera": "gone", **window}, "frigate_camera_not_found"),
+            ({"camera": "../x", **window}, "frigate_invalid_request"),
+            ({"camera": CAMERA, **backwards}, "frigate_invalid_request"),
+        ):
+            with self.assertRaises(m.FrigateError) as caught:
+                await b.recordings(msg)
+            self.assertEqual(caught.exception.code, code)
+
+
+class PlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_go2rtc_plays_frigates_vod_from_a_recordings_start(self):
+        frigate = recorded()
+        result = await bridge(frigate).playback(
+            {"camera": CAMERA, "offer": OFFER, "start": T0 + 15}
+        )
+        [(name, offer)] = frigate.offers
+        self.assertRegex(name, rf"^rexlite_playback_[0-9a-f]{{8}}_{CAMERA}$")
+        self.assertEqual(offer, OFFER)
+        vod = f"/vod/{CAMERA}/start/{T0 + 10}.001/end/{T0 + 3615}/index.m3u8"
+        self.assertEqual(
+            frigate.go2rtc[name]["src"],
+            f"ffmpeg:http://127.0.0.1:5000{vod}#input=file#video=copy",
+        )
+        self.assertEqual(
+            result,
+            {
+                "camera": CAMERA,
+                "start": T0 + 10,
+                "end": T0 + 3615,
+                "timeline": [
+                    {"at": 0, "start": T0 + 10, "end": T0 + 30},
+                    {"at": 20, "start": T0 + 98, "end": T0 + 128},
+                ],
+                "answer": "v=0\r\nanswer",
+            },
+        )
+        # From a minute before: the recording that holds the time began earlier.
+        self.assertEqual(
+            queries(frigate, f"/api/{CAMERA}/recordings"),
+            [{"after": [str(T0 - 45)], "before": [str(T0 + 3615)]}],
+        )
+
+    async def test_nothing_recorded_or_a_bad_offer(self):
+        frigate = recorded()
+        b = bridge(frigate)
+        for msg, code in (
+            ({"start": T0 + 200}, "frigate_no_recordings"),
+            ({"start": T0, "offer": "nope"}, "frigate_invalid_request"),
+        ):
+            with self.assertRaises(m.FrigateError) as caught:
+                await b.playback({"camera": CAMERA, "offer": OFFER, **msg})
+            self.assertEqual(caught.exception.code, code)
+        self.assertEqual([c for c in frigate.calls if c[0] != "GET"], [])
+
+    async def test_a_failed_answer_leaves_no_stream(self):
+        frigate = recorded()
+        frigate.webrtc_down = True
+        with self.assertRaises(m.FrigateError) as caught:
+            await bridge(frigate).playback(
+                {"camera": CAMERA, "offer": OFFER, "start": T0}
+            )
+        self.assertEqual(caught.exception.code, "frigate_playback_failed")
+        self.assertEqual(
+            [n for n in frigate.go2rtc if n.startswith("rexlite_playback_")], []
+        )
+
+    async def test_unwatched_playbacks_go_and_only_a_few_play(self):
+        frigate = recorded()
+        frigate.go2rtc["rexlite_playback_00000001_x"] = {"consumers": []}
+        frigate.go2rtc["rexlite_playback_00000002_x"] = {"consumers": [{"id": 1}]}
+        b = bridge(frigate)
+        await b.prune_playbacks()
+        # Until this HA starts a playback, the minute timer leaves go2rtc alone.
+        self.assertEqual(frigate.calls, [])
+        msg = {"camera": CAMERA, "offer": OFFER, "start": T0}
+        await b.playback(msg)
+        self.assertNotIn("rexlite_playback_00000001_x", frigate.go2rtc)
+        self.assertIn("rexlite_playback_00000002_x", frigate.go2rtc)
+        self.assertIn(CAMERA, frigate.go2rtc)
+        await b.playback(msg)
+        await b.playback(msg)
+        with self.assertRaises(m.FrigateError) as caught:
+            await b.playback(msg)
+        self.assertEqual(caught.exception.code, "frigate_playback_busy")
+        # Everyone left: the minute timer removes every playback stream.
+        for info in frigate.go2rtc.values():
+            info.pop("consumers", None)
+        await b.prune_playbacks()
+        self.assertEqual(
+            [n for n in frigate.go2rtc if n.startswith("rexlite_playback_")], []
+        )
+        self.assertIn(CAMERA, frigate.go2rtc)
 
 
 class StorageTests(unittest.IsolatedAsyncioTestCase):

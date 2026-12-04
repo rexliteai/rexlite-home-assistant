@@ -96,12 +96,17 @@ _AUTH_FAULTS = ("notauthorized", "failedauthentication", "not authorized")
 
 
 class CameraError(Exception):
-    """User-facing failure; ``code`` is stable for the operation platform."""
+    """User-facing failure; ``code`` is stable for the operation platform.
 
-    def __init__(self, code: str, message: str) -> None:
+    ``fault`` is a SOAP fault's codes and reason in lower case, so a caller can
+    tell "not supported" apart from other refusals; it never reaches a result.
+    """
+
+    def __init__(self, code: str, message: str, *, fault: str = "") -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.fault = fault
 
 
 def _invalid(message: str) -> CameraError:
@@ -642,7 +647,9 @@ class OnvifClient:
             raise CameraError("camera_auth_failed", "攝影機帳號或密碼錯誤")
         if fault is not None or root is None or status >= 400:
             raise CameraError(
-                "camera_onvif_failed", f"攝影機的 ONVIF 服務拒絕了請求（HTTP {status}）"
+                "camera_onvif_failed",
+                f"攝影機的 ONVIF 服務拒絕了請求（HTTP {status}）",
+                fault=_fault_text(fault),
             )
         return root
 
@@ -781,10 +788,18 @@ class OnvifClient:
         )
 
 
-def _is_auth_fault(fault: Any) -> bool:
-    detail = " ".join(
-        (element.text or "") for element in fault.iter() if element.text
+def _fault_text(fault: Any) -> str:
+    """A SOAP fault's codes, subcodes and reason, in lower case."""
+
+    if fault is None:
+        return ""
+    return " ".join(
+        (element.text or "").strip() for element in fault.iter() if element.text
     ).lower()
+
+
+def _is_auth_fault(fault: Any) -> bool:
+    detail = _fault_text(fault)
     return any(marker in detail for marker in _AUTH_FAULTS)
 
 

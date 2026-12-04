@@ -12,6 +12,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import yaml
@@ -116,6 +117,18 @@ class Response:
         )
 
 
+class Slow(Response):
+    """A reply that arrives after the hub stopped waiting for it."""
+
+    def __init__(self, reply: Response, seconds: float = 1.0):
+        super().__init__(reply.status, reply.payload, reply.headers)
+        self.seconds = seconds
+
+    async def __aenter__(self):
+        await asyncio.sleep(self.seconds)
+        return self
+
+
 class Site:
     """A VIGI-like ONVIF camera (port 2020) and the hub's Frigate (5050)."""
 
@@ -140,6 +153,9 @@ class Site:
         self.go2rtc: dict[str, str] = {}
         self.offers: list[tuple[str, str]] = []
         self.backchannel = True
+        # GetAudioOutputs: tokens, or "unsupported" / "error" / "slow"; None is
+        # a camera without the action at all.
+        self.audio_outputs: list[str] | str | None = None
         self.ntp = ""
         # Frigate's config/set: (query keys and values in order, JSON body).
         self.config_sets: list[tuple[list[tuple[str, str]], dict]] = []
@@ -412,6 +428,34 @@ class Site:
         self.clock_mode = re.search(r"DateTimeType>([^<]+)<", body).group(1)
         return self.reply("<tds:SetSystemDateAndTimeResponse/>")
 
+    def on_GetAudioOutputs(self, _body):
+        if self.audio_outputs is None:
+            return Response(
+                400, ENVELOPE.format("<s:Fault>ActionNotSupported</s:Fault>")
+            )
+        if self.audio_outputs == "unsupported":
+            # SOAP 1.2, as the ONVIF Media specification words it.
+            return Response(
+                500,
+                ENVELOPE.format(
+                    "<s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode>"
+                    "<s:Value>ter:ActionNotSupported</s:Value><s:Subcode>"
+                    "<s:Value>ter:AudioOutputNotSupported</s:Value></s:Subcode>"
+                    '</s:Subcode></s:Code><s:Reason><s:Text xml:lang="en">'
+                    "Audio outputs are not supported</s:Text></s:Reason></s:Fault>"
+                ),
+            )
+        if self.audio_outputs == "error":
+            return Response(500, ENVELOPE.format("<s:Fault>Internal error</s:Fault>"))
+        if self.audio_outputs == "slow":
+            return Slow(self.reply("<trt:GetAudioOutputsResponse/>"))
+        outputs = "".join(
+            f'<trt:AudioOutputs token="{token}"/>' for token in self.audio_outputs
+        )
+        return self.reply(
+            f"<trt:GetAudioOutputsResponse>{outputs}</trt:GetAudioOutputsResponse>"
+        )
+
 
 def bridge(site: Site):
     async def sleep(_seconds):
@@ -484,6 +528,34 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         info = await bridge(Site(imaging=False)).camera_info({"camera": CAMERA})
         self.assertIsNone(info["image"])
         self.assertIsNotNone(info["ptz"])
+
+    async def test_info_says_whether_the_camera_has_a_speaker(self):
+        site = Site()
+        site.audio_outputs = ["AudioOutput_1"]
+        info = await bridge(site).camera_info({"camera": CAMERA})
+        self.assertIs(info["speaker"], True)
+        self.assertIn("GetAudioOutputs", [name for name, _body in site.actions])
+        # None listed, or the camera says it has none: the platform hides 通話.
+        for answer in ([], "unsupported", None):
+            with self.subTest(answer=answer):
+                site.audio_outputs = answer
+                info = await bridge(site).camera_info({"camera": CAMERA})
+                self.assertIs(info["speaker"], False)
+        # Any other failure: unknown, so the platform still offers 通話.
+        site.audio_outputs = "error"
+        info = await bridge(site).camera_info({"camera": CAMERA})
+        self.assertIsNone(info["speaker"])
+        self.assertIsNotNone(info["clock"])
+
+    async def test_a_camera_slow_to_list_its_audio_outputs_is_unknown(self):
+        site = Site()
+        site.audio_outputs = "slow"
+        with patch.object(control_module, "SPEAKER_SECONDS", 0.05):
+            info = await bridge(site).camera_info({"camera": CAMERA})
+        self.assertIsNone(info["speaker"])
+        # The rest of camera_info still answers.
+        self.assertIsNotNone(info["ptz"])
+        self.assertIsNotNone(info["clock"])
 
     async def test_move_stops_and_returns_a_frame(self):
         site = Site()
