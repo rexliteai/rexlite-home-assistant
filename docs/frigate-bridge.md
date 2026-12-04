@@ -19,7 +19,7 @@
 | `rexlite/frigate/add` | `operationId`（UUID v4）、`name`、`host`、`main`、`sub`、帳密、`mainWidth/Height`、`subWidth/Height`、`record`、`detect`、`ptz`、`onvifPort` | 背景工作 |
 | `rexlite/frigate/job` | `jobId` | 背景工作 |
 | `rexlite/frigate/remove` | `operationId`、`camera` | 背景工作 |
-| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
+| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）、`speaker`（有沒有喇叭：`true`／`false`／`null` 不確定）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
 | `rexlite/frigate/webrtc` | `camera`、`offer`（瀏覽器 SDP，含全部 ICE candidates）、`quality`（`main`／`sub`，預設 `sub`）、`talk` | `answer`（go2rtc SDP）、`quality`、`qualities`、`talk`（攝影機接受麥克風聲音） |
 | `rexlite/frigate/recordings` | `camera`、`start`、`end`（Unix 秒，最多 2 天） | `record`（攝影機目前是否錄影）、`periods`（有錄影的時段 start／end；相隔 5 秒內併成一段）、`events`（Frigate 的警報／偵測：start、end（進行中為 `null`）、severity `alert`／`detection`、objects；最多 200 筆）、`days`（有錄影的日期，主機時區，新到舊） |
 | `rexlite/frigate/playback` | `camera`、`offer`（瀏覽器 SDP，同 `webrtc`）、`start`（想看的時間）、`end`（選填，最多 `start` 後 1 小時） | `answer`、`start`（實際開始的時間：含 `start` 那段錄影的開頭）、`end`、`timeline`（`at`、`start`、`end`：回放第 p 秒是 `start + p − at`） |
@@ -81,6 +81,7 @@ Frigate 0.16 每次 ffmpeg 重開都會漏掉檔案描述元；攝影機串流�
 - `save_preset` 不帶 `token` 為新增，帶 `token` 為覆寫（目前位置＋新名稱）。
 - `image`：`SetImagingSettings`（`ForcePersistence`），欄位依 ONVIF 順序；`irCut` 為日夜模式：`AUTO`、`ON`（彩色）、`OFF`（黑白／紅外線）。
 - `clock`：`ntp: true` 寫入 NTP 伺服器（預設 `time.stdtime.gov.tw`）並改為 NTP 校時；`false` 以主機時間手動對時。兩者都寫入主機時區。
+- `speaker`（0.1.69 起）：ONVIF Media `GetAudioOutputs`，最多等 3 秒。列出音訊輸出為 `true`；沒有任何輸出，或回「不支援」的 fault（`ter:ActionNotSupported`、`ter:AudioOutputNotSupported`、Not Implemented 之類）為 `false`；逾時或其他錯誤為 `null`。平台見到 `false` 不顯示「通話」，`null` 照樣顯示；實際通話時的 `talk`（見 webrtc）才是準的，以它為準。
 
 ### webrtc（即時影像與通話）
 
