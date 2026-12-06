@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.71
+
+- **修正：只能變焦的攝影機被回報成可以轉動，平台因此畫出按了沒反應的方向鍵。**
+  - 南港展覽館的 TP-Link InSight S245ZI 是電動變焦半球（2.7–13.5 mm），沒有轉動馬達，`camera_info` 卻回 `panTilt: true`。
+  - 原因：0.1.39 起只要 ONVIF PTZ `GetNodes` 的回覆裡出現任何 pan/tilt space 就算可轉動，這台變焦機種的節點也列了。
+  - 型號規則：TP-Link VIGI／InSight 固定式機身（型號數字 2xx 半球、3xx 槍型、4xx 砲塔，如 InSight S245ZI、LPR345Z、VIGI C340S）一律 `panTilt: false`。這條規則只會拿掉轉動，不影響 `zoom`；5xx（VIGI C540V）、其他廠牌（含 Tapo）照舊只看 ONVIF。
+  - 型號取自 ONVIF `GetDeviceInformation`；它沒寫出 VIGI／InSight 時，改看攝影機在 Frigate 的名稱（加入時主機建議的名稱就是型號）。
+- ONVIF 的判讀收緊（所有廠牌）：
+  - 只讀 profile 的 PTZConfiguration 所指的那個節點；分不出來時和以前一樣讀全部節點。
+  - 範圍只有一個點（`Min` = `Max`）的 space 不算。沒寫範圍的照算。
+  - `GetNodes` 沒有回答時和以前一樣不帶 `panTilt`／`zoom`（平台兩者都顯示）；固定式機身此時仍回 `panTilt: false`。
+- `camera_info` 的 `ptz` 多一個 `reported`（只供查問題，平台不使用）：型號、讀的節點、列出的 space 與範圍、PTZConfiguration 的預設 space、只看 ONVIF 的答案、型號規則依什麼成立。判斷錯了可以直接從運營後台看出攝影機自己怎麼說。
+- `camera_control` 的 `move`：方向屬於上次 `camera_info` 回報為 `false` 的那一軸時，回 `camera_unsupported`、不連攝影機。主機啟動後還沒讀過 `camera_info` 的攝影機照常移動。
+- `camera_info` 對有 PTZ 服務的攝影機多送兩個 ONVIF 請求（`GetDeviceInformation`、`GetProfiles`）；沒有 PTZ 服務的攝影機不變。
+- 尚未驗證：S245ZI 實際的 ONVIF 回覆沒有紀錄（攝影機只在主機的區域網路內），更新後由 `reported` 可以讀到。
+- 測試：測試替身的攝影機新增 `GetNodes`、`GetDeviceInformation` 與 profile 的 PTZConfiguration。新增的案例：S245ZI 列出 pan/tilt 與 zoom 仍只回變焦、方向被拒而變焦照常；VIGI C540V 兩者皆有；其他廠牌只列 zoom；Tapo 與其他廠牌不套型號規則；`GetNodes` 失敗；讀不到型號；ONVIF 型號沒有品牌時看名稱；範圍為單一點；兩個節點時讀 profile 用的那個。
+
 ## 0.1.70
 
 - **修正：0.1.69 把攝影機誤判為沒有喇叭，平台因此不顯示「通話」。**

@@ -1155,6 +1155,9 @@ class FrigateBridge:
         self.active: asyncio.Task | None = None
         # One ONVIF operation per camera at a time (a move ends with a stop).
         self.camera_locks: dict[str, asyncio.Lock] = {}
+        # What the last camera_info said each camera can do (``panTilt``,
+        # ``zoom``); a move on an axis it reported as missing is refused.
+        self.ptz_axes: dict[str, dict] = {}
         # OpenAPI session tokens, per camera and password. OpenAPI requests
         # queue on their own lock, so a slow camera never holds up ONVIF.
         self.vigi_tokens: dict[str, tuple[str, float]] = {}
@@ -2212,7 +2215,8 @@ class FrigateBridge:
         api = await self.api()
         raw = await api.raw_config()
         access = camera_access(raw, camera)
-        control = CameraControl(self.session, access)
+        label = f"{camera} {camera_label(raw, camera)}"
+        control = CameraControl(self.session, access, label=label)
         await control.connect()
         return api, control, raw
 
@@ -2221,6 +2225,7 @@ class FrigateBridge:
         async with self.camera_locks.setdefault(camera, asyncio.Lock()):
             api, control, raw = await self._control(camera)
             info = await control.info()
+            self.ptz_axes[camera] = info["ptz"] or {}
             # Also catches 畫質 changed on the camera's own page or app.
             await self._name_live_streams(api, raw, camera, control, info["quality"])
             # Whether 通話 reaches the camera is known only once someone calls
@@ -2345,6 +2350,17 @@ class FrigateBridge:
     async def camera_control(self, msg: dict) -> dict:
         camera, op = str(msg.get("camera") or ""), str(msg.get("op") or "")
         async with self.camera_locks.setdefault(camera, asyncio.Lock()):
+            if op == "move":
+                # The platform hides these controls; an older one, or a call
+                # made by hand, gets an answer instead of a move that does
+                # nothing. Unknown (no camera_info since start) moves.
+                zoom = str(msg.get("direction") or "").startswith("zoom")
+                known = self.ptz_axes.get(camera, {})
+                if known.get("zoom" if zoom else "panTilt") is False:
+                    raise CameraError(
+                        "camera_unsupported",
+                        "這台攝影機不能變焦" if zoom else "這台攝影機不能轉動",
+                    )
             api, control, raw = await self._control(camera)
             result: dict[str, Any] = {"camera": camera, "op": op}
             if op == "move":

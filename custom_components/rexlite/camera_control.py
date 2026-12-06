@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -60,6 +61,14 @@ _ZOOM_SPACES = {
     "AbsoluteZoomPositionSpace",
     "RelativeZoomTranslationSpace",
 }
+MAX_PTZ_SPACES = 12
+# TP-Link VIGI / InSight model numbers name the body: 2xx dome, 3xx bullet,
+# 4xx turret, all mounted fixed; 5xx (VIGI C540V) is the one that turns. A
+# varifocal one (InSight S245ZI, LPR345Z) has a zoom motor and so a PTZ
+# service, and may list pan/tilt spaces it cannot use. Tapo numbers differ
+# (a Tapo C210 turns), so the name must say VIGI or InSight.
+_VIGI_MODEL = re.compile(r"vigi|insight", re.IGNORECASE)
+_FIXED_BODY = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{1,4}[234]\d{2}(?!\d)")
 DIRECTIONS = {
     "up": (0.0, 1.0, 0.0),
     "down": (0.0, -1.0, 0.0),
@@ -170,13 +179,55 @@ def stream_sources(raw: str, camera: str) -> dict[str, str]:
     return found
 
 
+def fixed_mount(model: str) -> bool:
+    """A TP-Link VIGI / InSight body without a pan/tilt motor, by model name."""
+
+    return bool(_VIGI_MODEL.search(model) and _FIXED_BODY.search(model))
+
+
+def _range(space: Any, name: str) -> list[float] | None:
+    """A space's ``XRange`` / ``YRange`` as [min, max]; None when not given."""
+
+    low = _number(_text(_first_child_path(space, (name, "Min"))))
+    high = _number(_text(_first_child_path(space, (name, "Max"))))
+    return None if low is None or high is None else [low, high]
+
+
+def _spaces(nodes: list[Any]) -> list[dict]:
+    """The pan/tilt and zoom spaces the nodes list, with their ranges."""
+
+    found = []
+    for node in nodes:
+        for element in node.iter():
+            name = _local(element.tag)
+            if name not in _PAN_TILT_SPACES | _ZOOM_SPACES:
+                continue
+            space: dict[str, Any] = {"space": name, "x": _range(element, "XRange")}
+            if name in _PAN_TILT_SPACES:
+                space["y"] = _range(element, "YRange")
+            found.append(space)
+    return found
+
+
+def _usable(space: dict) -> bool:
+    """False for a space whose every range is a single point: nowhere to go."""
+
+    ranges = [r for r in (space.get("x"), space.get("y")) if r is not None]
+    return not ranges or any(low != high for low, high in ranges)
+
+
 class CameraControl:
     """One camera's ONVIF services, found once per request."""
 
-    def __init__(self, session: Any, access: dict, *, seconds: float = 6) -> None:
+    def __init__(
+        self, session: Any, access: dict, *, seconds: float = 6, label: str = ""
+    ) -> None:
         self.session = session
         self.access = access
         self.seconds = seconds
+        # What Frigate calls the camera: the model the hub suggested when it
+        # was added, unless the installer typed another name.
+        self.label = label
         self.client: OnvifClient | None = None
         self.urls: dict[str, str] = {}
         self.profile = ""
@@ -257,15 +308,86 @@ class CameraControl:
                 break
         return found
 
-    async def ptz_axes(self) -> dict:
-        """Which moves the camera's PTZ node offers; a varifocal bullet only zooms."""
+    async def _ptz_configuration(self) -> Any:
+        """The PTZConfiguration of the profile every PTZ request names."""
 
-        root = await self._call("PTZ", PTZ_NS, "GetNodes", "")
-        names = {_local(element.tag) for element in root.iter()}
-        return {
-            "panTilt": bool(names & _PAN_TILT_SPACES),
-            "zoom": bool(names & _ZOOM_SPACES),
+        root = await self._call("Media", MEDIA_NS, "GetProfiles", "")
+        for element in root.iter():
+            if _local(element.tag) == "Profiles" and element.get("token") == (
+                self.profile
+            ):
+                return _first_child_path(element, ("PTZConfiguration",))
+        return None
+
+    async def ptz_axes(self) -> dict:
+        """Whether the camera turns and zooms, and what it said about it.
+
+        ``panTilt`` / ``zoom`` are left out when the camera does not answer
+        ``GetNodes``: the platform then shows both, as for an older hub.
+        ``reported`` is what the decision was made from, so a wrong one can be
+        told from the platform: the model, the node read, the spaces it lists,
+        the default spaces of the profile's PTZConfiguration (Frigate goes by
+        those), ONVIF's own answer and whether the model overruled it.
+
+        - The node is the one the profile's PTZConfiguration names; every node
+          when that cannot be told.
+        - A space whose ranges are single points does not count.
+        - A fixed-mount VIGI / InSight body never turns, whatever its node
+          lists (``fixed_mount``). The model only ever takes pan/tilt away.
+          When ONVIF's model names no VIGI / InSight, the camera's name in
+          Frigate is read the same way (``fixedMount`` says which: "model",
+          "name" or None).
+        """
+
+        assert self.client is not None
+        device: dict = {}
+        with contextlib.suppress(CameraError):
+            device = await self.client.device_information()
+        model = str(device.get("model") or "")
+        reported: dict[str, Any] = {
+            "maker": str(device.get("manufacturer") or "")[:40] or None,
+            "model": model[:60] or None,
+            "node": None,
+            "spaces": None,
+            "defaults": None,
+            "panTilt": None,
+            "zoom": None,
+            "fixedMount": "model"
+            if fixed_mount(model)
+            else "name"
+            if not _VIGI_MODEL.search(model) and fixed_mount(self.label)
+            else None,
         }
+        axes: dict[str, Any] = {}
+
+        configuration = None
+        with contextlib.suppress(CameraError):
+            configuration = await self._ptz_configuration()
+        if configuration is not None:
+            reported["defaults"] = [
+                _local(child.tag).removeprefix("Default")
+                for child in configuration
+                if _local(child.tag).startswith("Default")
+                and _local(child.tag).endswith("Space")
+                and (child.text or "").strip()
+            ][:MAX_PTZ_SPACES]
+
+        with contextlib.suppress(CameraError):
+            root = await self._call("PTZ", PTZ_NS, "GetNodes", "")
+            nodes = [e for e in root.iter() if _local(e.tag) == "PTZNode"]
+            token = _text(configuration, "NodeToken")
+            named = [node for node in nodes if token and node.get("token") == token]
+            if named:
+                reported["node"] = token[:64]
+            # A reply without PTZNode elements is read whole, as before 0.1.71.
+            spaces = _spaces(named or nodes or [root])
+            reported["spaces"] = spaces[:MAX_PTZ_SPACES]
+            usable = {space["space"] for space in spaces if _usable(space)}
+            axes["panTilt"] = reported["panTilt"] = bool(usable & _PAN_TILT_SPACES)
+            axes["zoom"] = reported["zoom"] = bool(usable & _ZOOM_SPACES)
+        if reported["fixedMount"]:
+            axes["panTilt"] = False
+        return {**axes, "reported": reported}
 
     def _profile_xml(self) -> str:
         if not self.profile:
@@ -625,10 +747,10 @@ class CameraControl:
             ptz: dict[str, Any] = {}
             with contextlib.suppress(CameraError):
                 ptz["presets"] = await self.presets()
-            with contextlib.suppress(CameraError):
-                ptz.update(await self.ptz_axes())
-            if ptz:
-                result["ptz"] = {"presets": [], **ptz}
+            axes = await self.ptz_axes()
+            # Null when the PTZ service answers neither request, as before.
+            if ptz or "panTilt" in axes or "zoom" in axes:
+                result["ptz"] = {"presets": [], **ptz, **axes}
         if "Imaging" in self.urls and self.source:
             with contextlib.suppress(CameraError):
                 result["image"] = await self.image() or None
