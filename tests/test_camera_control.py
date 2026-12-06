@@ -82,6 +82,45 @@ NAMED = (
 )
 
 
+def ptz_space(name: str, x=(-1, 1), y=(-1, 1)) -> str:
+    """One entry of a node's SupportedPTZSpaces; zoom spaces have no YRange."""
+
+    kind = "PanTilt" if "PanTilt" in name else "Zoom"
+    ranges = f"<tt:XRange><tt:Min>{x[0]}</tt:Min><tt:Max>{x[1]}</tt:Max></tt:XRange>"
+    if kind == "PanTilt":
+        ranges += (
+            f"<tt:YRange><tt:Min>{y[0]}</tt:Min><tt:Max>{y[1]}</tt:Max></tt:YRange>"
+        )
+    return (
+        f"<tt:{name}><tt:URI>http://www.onvif.org/ver10/tptz/{kind}Spaces/"
+        f"GenericSpace</tt:URI>{ranges}</tt:{name}>"
+    )
+
+
+def ptz_node(token: str, *spaces: str) -> str:
+    return (
+        f'<tptz:PTZNode token="{token}"><tt:Name>{token}</tt:Name>'
+        f"<tt:SupportedPTZSpaces>{''.join(spaces)}</tt:SupportedPTZSpaces>"
+        "<tt:MaximumNumberOfPresets>8</tt:MaximumNumberOfPresets>"
+        "<tt:HomeSupported>false</tt:HomeSupported></tptz:PTZNode>"
+    )
+
+
+PAN_TILT = (
+    ptz_space("AbsolutePanTiltPositionSpace"),
+    ptz_space("RelativePanTiltTranslationSpace"),
+    ptz_space("ContinuousPanTiltVelocitySpace"),
+)
+ZOOM = (
+    ptz_space("AbsoluteZoomPositionSpace", x=(0, 1)),
+    ptz_space("ContinuousZoomVelocitySpace"),
+)
+NODE = "PTZNODETOKEN"
+# A camera that turns and zooms, and what a varifocal body may list all the same.
+FULL_NODE = ptz_node(NODE, *PAN_TILT, *ZOOM)
+ZOOM_NODE = ptz_node(NODE, *ZOOM)
+
+
 def flatten(data: dict, prefix: str = ""):
     for key, value in data.items():
         path = f"{prefix}.{key}" if prefix else key
@@ -119,9 +158,24 @@ class Response:
 class Site:
     """A VIGI-like ONVIF camera (port 2020) and the hub's Frigate (5050)."""
 
-    def __init__(self, *, imaging: bool = True, password: str = PASSWORD):
+    def __init__(
+        self,
+        *,
+        imaging: bool = True,
+        password: str = PASSWORD,
+        maker: str = "TP-Link",
+        model: str = "VIGI C540V",
+        nodes: str | None = FULL_NODE,
+        node_token: str | None = NODE,
+    ):
         self.imaging = imaging
         self.password = password
+        self.maker = maker
+        self.model = model
+        # GetNodes' answer; None: the camera does not answer it.
+        self.nodes = nodes
+        # The node the profiles' PTZConfiguration names; None: no configuration.
+        self.node_token = node_token
         self.raw = RAW
         self.actions: list[tuple[str, str]] = []
         self.presets = {"1": "大門", "2": "停車場"}
@@ -309,7 +363,39 @@ class Site:
             "</tds:Capabilities></tds:GetCapabilitiesResponse>"
         )
 
+    def on_GetDeviceInformation(self, _body):
+        return self.reply(
+            "<tds:GetDeviceInformationResponse>"
+            f"<tds:Manufacturer>{self.maker}</tds:Manufacturer>"
+            f"<tds:Model>{self.model}</tds:Model>"
+            "<tds:FirmwareVersion>2.0.1 Build 250101</tds:FirmwareVersion>"
+            "<tds:SerialNumber>ABC123</tds:SerialNumber>"
+            "<tds:HardwareId>1.0</tds:HardwareId>"
+            "</tds:GetDeviceInformationResponse>"
+        )
+
+    def on_GetNodes(self, _body):
+        if self.nodes is None:
+            return Response(
+                400, ENVELOPE.format("<s:Fault>ActionNotSupported</s:Fault>")
+            )
+        return self.reply(
+            f"<tptz:GetNodesResponse>{self.nodes}</tptz:GetNodesResponse>"
+        )
+
     def on_GetProfiles(self, _body):
+        space = "http://www.onvif.org/ver10/tptz"
+        ptz = (
+            '<tt:PTZConfiguration token="ptz_cfg"><tt:Name>PTZ</tt:Name>'
+            f"<tt:UseCount>2</tt:UseCount><tt:NodeToken>{self.node_token}</tt:NodeToken>"
+            f"<tt:DefaultContinuousPanTiltVelocitySpace>{space}/PanTiltSpaces/"
+            "VelocityGenericSpace</tt:DefaultContinuousPanTiltVelocitySpace>"
+            f"<tt:DefaultContinuousZoomVelocitySpace>{space}/ZoomSpaces/"
+            "VelocityGenericSpace</tt:DefaultContinuousZoomVelocitySpace>"
+            "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout></tt:PTZConfiguration>"
+            if self.node_token
+            else ""
+        )
         profiles = "".join(
             f'<trt:Profiles token="profile_{i}"><tt:Name>{name}</tt:Name>'
             "<tt:VideoSourceConfiguration><tt:SourceToken>vsrc</tt:SourceToken>"
@@ -321,7 +407,7 @@ class Site:
             f"<tt:RateControl><tt:FrameRateLimit>{e['fps']}</tt:FrameRateLimit>"
             "<tt:EncodingInterval>1</tt:EncodingInterval>"
             f"<tt:BitrateLimit>{e['kbps']}</tt:BitrateLimit></tt:RateControl>"
-            "</tt:VideoEncoderConfiguration></trt:Profiles>"
+            f"</tt:VideoEncoderConfiguration>{ptz}</trt:Profiles>"
             for i, (name, e) in enumerate(
                 (("mainStream", self.encoders[0]), ("minorStream", self.encoders[1])), 1
             )
@@ -487,6 +573,41 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "camera_credentials_missing")
 
 
+class FixedMountTests(unittest.TestCase):
+    def test_vigi_and_insight_bodies(self):
+        fixed = (
+            "InSight S245ZI",
+            "VIGI InSight S245ZI",
+            "InSight-S245ZI",
+            "insight_s245zi",
+            "InSight LPR345Z",
+            "InSight S385",
+            "InSight S345ZI(IN) 1.8",
+            "VIGI C340S",
+            "VIGI C240I",
+            "VIGI C440-W",
+            "VIGI C340-4G",
+        )
+        for model in fixed:
+            self.assertTrue(control_module.fixed_mount(model), model)
+        free = (
+            "VIGI C540V",
+            "VIGI C540-W",
+            "VIGI C540-4G",
+            "VIGI NVR1008H",
+            "VIGI NVR2016H",
+            "InSight S655I",
+            "InSight PTZ5425",
+            "Tapo C210",
+            "C210",
+            "S245ZI",
+            "DS-2CD2143G2-I",
+            "",
+        )
+        for model in free:
+            self.assertFalse(control_module.fixed_mount(model), model)
+
+
 class ControlTests(unittest.IsolatedAsyncioTestCase):
     async def test_info_lists_ptz_image_and_clock(self):
         site = Site()
@@ -512,6 +633,166 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         info = await bridge(Site(imaging=False)).camera_info({"camera": CAMERA})
         self.assertIsNone(info["image"])
         self.assertIsNotNone(info["ptz"])
+
+    async def test_pan_tilt_camera_keeps_both_axes(self):
+        # VIGI C540V: 5xx is the body that turns; ONVIF decides.
+        ptz = (await bridge(Site()).camera_info({"camera": CAMERA}))["ptz"]
+        self.assertEqual((ptz["panTilt"], ptz["zoom"]), (True, True))
+        reported = ptz["reported"]
+        self.assertEqual(
+            (reported["maker"], reported["model"], reported["node"]),
+            ("TP-Link", "VIGI C540V", NODE),
+        )
+        self.assertEqual(
+            (reported["panTilt"], reported["zoom"], reported["fixedMount"]),
+            (True, True, None),
+        )
+        self.assertEqual(
+            reported["defaults"],
+            ["ContinuousPanTiltVelocitySpace", "ContinuousZoomVelocitySpace"],
+        )
+        self.assertIn(
+            {"space": "ContinuousPanTiltVelocitySpace", "x": [-1, 1], "y": [-1, 1]},
+            reported["spaces"],
+        )
+        self.assertIn(
+            {"space": "AbsoluteZoomPositionSpace", "x": [0, 1]}, reported["spaces"]
+        )
+
+    async def test_varifocal_dome_listing_pan_tilt_only_zooms(self):
+        # The InSight S245ZI (2026南港展覽館) has a zoom motor and no pan/tilt
+        # motor, yet 0.1.70 reported panTilt: its node lists the spaces.
+        site = Site(model="InSight S245ZI")
+        b = bridge(site)
+        ptz = (await b.camera_info({"camera": CAMERA}))["ptz"]
+        self.assertEqual((ptz["panTilt"], ptz["zoom"]), (False, True))
+        self.assertEqual(ptz["presets"][0], {"token": "1", "name": "大門"})
+        # What the camera itself said stays readable from the platform.
+        reported = ptz["reported"]
+        self.assertEqual(
+            (reported["panTilt"], reported["zoom"], reported["fixedMount"]),
+            (True, True, "model"),
+        )
+        self.assertEqual(reported["model"], "InSight S245ZI")
+        # A direction is refused without reaching the camera; zoom still moves.
+        before = len(site.actions)
+        with self.assertRaises(CameraError) as caught:
+            await b.camera_control(
+                {"camera": CAMERA, "op": "move", "direction": "left"}
+            )
+        self.assertEqual(caught.exception.code, "camera_unsupported")
+        self.assertEqual(len(site.actions), before)
+        await b.camera_control({"camera": CAMERA, "op": "move", "direction": "zoom_in"})
+        self.assertEqual(
+            [name for name, _body in site.actions][-2:], ["ContinuousMove", "Stop"]
+        )
+        self.assertIn("<tt:Zoom", site.actions[-2][1])
+
+    async def test_fixed_body_without_nodes_still_does_not_turn(self):
+        site = Site(model="InSight LPR345Z", nodes=None)
+        ptz = (await bridge(site).camera_info({"camera": CAMERA}))["ptz"]
+        self.assertIs(ptz["panTilt"], False)
+        self.assertNotIn("zoom", ptz)
+        self.assertIsNone(ptz["reported"]["spaces"])
+
+    async def test_other_maker_listing_only_zoom_only_zooms(self):
+        site = Site(maker="Dahua", model="IPC-HFW5442E-ZE", nodes=ZOOM_NODE)
+        b = bridge(site)
+        ptz = (await b.camera_info({"camera": CAMERA}))["ptz"]
+        self.assertEqual((ptz["panTilt"], ptz["zoom"]), (False, True))
+        self.assertEqual(
+            (ptz["reported"]["panTilt"], ptz["reported"]["fixedMount"]), (False, None)
+        )
+        with self.assertRaises(CameraError):
+            await b.camera_control({"camera": CAMERA, "op": "move", "direction": "up"})
+
+    async def test_other_maker_is_left_to_onvif(self):
+        # A number like a fixed VIGI body means nothing on another camera: the
+        # Tapo C210 turns.
+        for maker, model in (("TP-Link", "Tapo C210"), ("Dahua", "SD229")):
+            ptz = (
+                await bridge(Site(maker=maker, model=model)).camera_info(
+                    {"camera": CAMERA}
+                )
+            )["ptz"]
+            self.assertEqual((ptz["panTilt"], ptz["zoom"]), (True, True), model)
+
+    async def test_axes_are_left_out_when_nodes_fail(self):
+        # As before 0.1.71: the platform then shows both.
+        site = Site(nodes=None)
+        b = bridge(site)
+        ptz = (await b.camera_info({"camera": CAMERA}))["ptz"]
+        self.assertNotIn("panTilt", ptz)
+        self.assertNotIn("zoom", ptz)
+        self.assertEqual(len(ptz["presets"]), 2)
+        self.assertEqual(ptz["reported"]["model"], "VIGI C540V")
+        self.assertIsNone(ptz["reported"]["panTilt"])
+        # Unknown moves.
+        await b.camera_control({"camera": CAMERA, "op": "move", "direction": "left"})
+        self.assertIn("ContinuousMove", [name for name, _body in site.actions])
+        # Neither presets nor nodes: no PTZ section, as before.
+        site.on_GetPresets = None
+        self.assertIsNone((await b.camera_info({"camera": CAMERA}))["ptz"])
+
+    async def test_axes_without_device_information(self):
+        site = Site(model="InSight S245ZI", nodes=ZOOM_NODE)
+        site.on_GetDeviceInformation = None
+        ptz = (await bridge(site).camera_info({"camera": CAMERA}))["ptz"]
+        self.assertEqual((ptz["panTilt"], ptz["zoom"]), (False, True))
+        self.assertEqual(
+            (ptz["reported"]["model"], ptz["reported"]["fixedMount"]), (None, None)
+        )
+
+    async def test_name_in_frigate_stands_in_for_a_model_without_a_brand(self):
+        # Added as the hub suggested ("InSight-S245ZI"), should the camera's
+        # ONVIF model say less than that.
+        named = RAW.replace(
+            "friendly_name: VIGI C540V", "friendly_name: InSight-S245ZI"
+        )
+        for model in ("S245ZI", ""):
+            site = Site(model=model)
+            site.raw = named
+            ptz = (await bridge(site).camera_info({"camera": CAMERA}))["ptz"]
+            self.assertEqual((ptz["panTilt"], ptz["zoom"]), (False, True), model)
+            self.assertEqual(ptz["reported"]["fixedMount"], "name")
+        # ONVIF naming a VIGI model is believed over the name: another camera
+        # may have taken the address.
+        site = Site(model="VIGI C540V")
+        site.raw = named
+        ptz = (await bridge(site).camera_info({"camera": CAMERA}))["ptz"]
+        self.assertEqual((ptz["panTilt"], ptz["zoom"]), (True, True))
+        self.assertIsNone(ptz["reported"]["fixedMount"])
+
+    async def test_a_space_without_a_range_does_not_count(self):
+        still = ptz_space("ContinuousPanTiltVelocitySpace", x=(0, 0), y=(0, 0))
+        site = Site(maker="ACME", model="Z1", nodes=ptz_node(NODE, still, *ZOOM))
+        ptz = (await bridge(site).camera_info({"camera": CAMERA}))["ptz"]
+        self.assertEqual((ptz["panTilt"], ptz["zoom"]), (False, True))
+        self.assertIn(
+            {"space": "ContinuousPanTiltVelocitySpace", "x": [0, 0], "y": [0, 0]},
+            ptz["reported"]["spaces"],
+        )
+        # One axis is enough (a tilt-only head); a space without ranges counts.
+        tilt = ptz_space("ContinuousPanTiltVelocitySpace", x=(0, 0))
+        bare = "<tt:ContinuousZoomVelocitySpace/>"
+        site = Site(maker="ACME", model="Z1", nodes=ptz_node(NODE, tilt, bare))
+        ptz = (await bridge(site).camera_info({"camera": CAMERA}))["ptz"]
+        self.assertEqual((ptz["panTilt"], ptz["zoom"]), (True, True))
+
+    async def test_reads_the_node_the_profile_uses(self):
+        nodes = ptz_node("dome", *PAN_TILT, *ZOOM) + ptz_node("lens", *ZOOM)
+        site = Site(maker="ACME", model="Z1", nodes=nodes, node_token="lens")
+        ptz = (await bridge(site).camera_info({"camera": CAMERA}))["ptz"]
+        self.assertEqual((ptz["panTilt"], ptz["zoom"]), (False, True))
+        self.assertEqual(ptz["reported"]["node"], "lens")
+        # A profile without a PTZConfiguration, or naming a node that is not
+        # listed: every node counts, as before 0.1.71.
+        for token in (None, "gone"):
+            site = Site(maker="ACME", model="Z1", nodes=nodes, node_token=token)
+            ptz = (await bridge(site).camera_info({"camera": CAMERA}))["ptz"]
+            self.assertEqual((ptz["panTilt"], ptz["zoom"]), (True, True))
+            self.assertIsNone(ptz["reported"]["node"])
+            self.assertEqual(ptz["reported"]["defaults"] is None, token is None)
 
     async def test_info_leaves_talk_to_the_call(self):
         site = Site()

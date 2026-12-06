@@ -19,7 +19,7 @@
 | `rexlite/frigate/add` | `operationId`（UUID v4）、`name`、`host`、`main`、`sub`、帳密、`mainWidth/Height`、`subWidth/Height`、`record`、`detect`、`ptz`、`onvifPort` | 背景工作 |
 | `rexlite/frigate/job` | `jobId` | 背景工作 |
 | `rexlite/frigate/remove` | `operationId`、`camera` | 背景工作 |
-| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）、`speaker`（0.1.70 起一律 `null`：能不能通話在按「通話」時由 webrtc 的 `talk` 回答）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
+| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`、`panTilt`、`zoom`、`reported`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）、`speaker`（0.1.70 起一律 `null`：能不能通話在按「通話」時由 webrtc 的 `talk` 回答）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
 | `rexlite/frigate/webrtc` | `camera`、`offer`（瀏覽器 SDP，含全部 ICE candidates）、`quality`（`main`／`sub`，預設 `sub`）、`talk` | `answer`（go2rtc SDP）、`quality`、`qualities`、`talk`（攝影機有語音回傳通道，收得到麥克風聲音） |
 | `rexlite/frigate/recordings` | `camera`、`start`、`end`（Unix 秒，最多 2 天） | `record`（攝影機目前是否錄影）、`periods`（有錄影的時段 start／end；相隔 5 秒內併成一段）、`events`（Frigate 的警報／偵測：start、end（進行中為 `null`）、severity `alert`／`detection`、objects；最多 200 筆）、`days`（有錄影的日期，主機時區，新到舊） |
 | `rexlite/frigate/playback` | `camera`、`offer`（瀏覽器 SDP，同 `webrtc`）、`start`（想看的時間）、`end`（選填，最多 `start` 後 1 小時） | `answer`、`start`（實際開始的時間：含 `start` 那段錄影的開頭）、`end`、`timeline`（`at`、`start`、`end`：回放第 p 秒是 `start + p − at`） |
@@ -76,6 +76,11 @@ Frigate 0.16 每次 ffmpeg 重開都會漏掉檔案描述元；攝影機串流�
 
 - 帳密：主機從本機 Frigate 的 `/api/config/raw` 讀這台攝影機的 `onvif` 帳密，沒有則用它的 go2rtc restream 或 ffmpeg 網址裡的帳密；只用於這次請求，不寫入 HA、不回傳、不出現在錯誤訊息。帳密含 Frigate 環境變數（`{FRIGATE_…}`）時回 `camera_credentials_missing`；攝影機改過密碼回 `camera_auth_failed`（請移除後重新加入）。
 - 直接以 ONVIF 連攝影機（先試 Frigate 設定的 `onvif.port`，再試 2020、80、8000、8899），不經 Frigate 的 PTZ：Frigate 只在啟動時讀預置點，新存的預置點要重啟才看得到。
+- `ptz`：攝影機沒有 ONVIF PTZ 服務時為 `null`，否則 `{presets, panTilt, zoom, reported}`。平台見到 `panTilt: false` 不顯示方向鍵、`zoom: false` 不顯示變焦；沒有這個鍵（攝影機不回答 `GetNodes`，或 0.1.39 以前的主機）視為支援。
+  - `zoom`、`panTilt` 來自 ONVIF PTZ `GetNodes`：讀 profile 的 PTZConfiguration 所指的節點（分不出來才讀全部節點），列出該類 space 且範圍不是單一點（`Min` = `Max`）才算。
+  - 型號規則（0.1.71 起）只會拿掉 `panTilt`：TP-Link VIGI／InSight 固定式機身（型號數字 2xx 半球、3xx 槍型、4xx 砲塔，例如 InSight S245ZI、LPR345Z）一律 `panTilt: false`。這類變焦機種有 PTZ 服務，節點卻可能列出用不到的 pan/tilt space。5xx（VIGI C540V）與其他廠牌只看 ONVIF。型號取自 ONVIF `GetDeviceInformation`；它沒寫出 VIGI／InSight 時，改看這台攝影機在 Frigate 的名稱（加入時主機建議的就是型號）。
+  - `reported`（0.1.71 起，只供查問題，平台不使用）：`maker`、`model`、`node`（讀的節點 token，讀全部時為 `null`）、`spaces`（列出的 space 與 `x`／`y` 範圍，最多 12 個）、`defaults`（PTZConfiguration 的預設 space，Frigate 依此判斷）、`panTilt`／`zoom`（只看 ONVIF 的答案）、`fixedMount`（型號規則依什麼成立：`"model"`、`"name"`，不成立為 `null`）。
+  - `move` 的方向屬於上次 `camera_info` 回報為 `false` 的那一軸時，回 `camera_unsupported`、不連攝影機；主機啟動後還沒讀過 `camera_info` 時照常移動。
 - `move`：主機送 `ContinuousMove`，`seconds` 後一定送 `Stop`；雲端斷線也不會讓攝影機一直轉。同一台攝影機的操作依序執行。
 - `goto`：`GotoPreset` 後等 2.5 秒取一張畫面；`move` 等 0.6 秒。畫面取自 Frigate `latest.jpg`（`X-Cache-Bypass`）。
 - `save_preset` 不帶 `token` 為新增，帶 `token` 為覆寫（目前位置＋新名稱）。
