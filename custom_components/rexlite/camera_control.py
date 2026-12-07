@@ -15,12 +15,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 from xml.etree.ElementTree import tostring
 from xml.sax.saxutils import escape
 
+from .camera_clock import offset_minutes, read_clock, shown_offset, write_clock
 from .camera_probe import (
     ONVIF_PORTS,
     CameraError,
@@ -32,7 +34,6 @@ from .camera_probe import (
     _text,
     split_credentials,
 )
-from .vigi_setup import posix_tz
 
 MEDIA_NS = "http://www.onvif.org/ver10/media/wsdl"
 PTZ_NS = "http://www.onvif.org/ver20/ptz/wsdl"
@@ -646,32 +647,24 @@ class CameraControl:
 
     # Clock -----------------------------------------------------------------
 
-    async def clock(self) -> dict:
+    async def clock(self, time_zone: str | None = None) -> dict:
+        """The camera's clock, as it runs and as its picture shows it.
+
+        ``cameraTime`` and ``driftSeconds`` are its UTC clock. ``localTime``
+        is what the camera prints on the picture: the same clock moved by the
+        camera's own zone, ``zoneOffsetMinutes`` east of UTC. A camera is
+        right only when that zone is the hub's (``hubOffsetMinutes``) too;
+        both are null when the camera reports no local time.
+        """
+
         assert self.client is not None
-        root = await self.client.call(
-            self.client.device_url,
-            f"{DEVICE_NS}/GetSystemDateAndTime",
-            "<tds:GetSystemDateAndTime/>",
-        )
-        utc = _first(root, "UTCDateTime")
-        values = [
-            _int(_text(utc, *path))
-            for path in (
-                ("Date", "Year"),
-                ("Date", "Month"),
-                ("Date", "Day"),
-                ("Time", "Hour"),
-                ("Time", "Minute"),
-                ("Time", "Second"),
-            )
-        ]
+        reading = await read_clock(self.client)
         camera_time = None
         drift = None
-        if all(value is not None for value in values):
-            with contextlib.suppress(ValueError, TypeError):
-                moment = datetime(*values, tzinfo=UTC)  # type: ignore[arg-type,misc]
-                camera_time = moment.isoformat()
-                drift = int((moment - datetime.now(UTC)).total_seconds())
+        if reading.utc is not None:
+            moment = reading.utc.replace(tzinfo=UTC)
+            camera_time = moment.isoformat()
+            drift = int((moment - datetime.now(UTC)).total_seconds())
         server = None
         with contextlib.suppress(CameraError):
             ntp = await self.client.call(
@@ -684,51 +677,49 @@ class CameraControl:
                 or _text(ntp, "NTPFromDHCP", "IPv4Address")
                 or None
             )
+        shown = reading.offset
         return {
-            "ntp": _text(root, "DateTimeType").upper() == "NTP",
+            "ntp": reading.ntp,
             "server": server,
-            "timeZone": _text(root, "TimeZone", "TZ")[:40] or None,
+            "timeZone": reading.time_zone[:40] or None,
             "cameraTime": camera_time,
             "driftSeconds": drift,
+            "localTime": (
+                reading.local.isoformat()
+                if reading.local is not None and shown is not None
+                else None
+            ),
+            "zoneOffsetMinutes": shown,
+            "hubOffsetMinutes": offset_minutes(time_zone),
         }
 
-    async def set_clock(self, ntp: bool, server: str, time_zone: str | None) -> None:
+    async def set_clock(
+        self,
+        ntp: bool,
+        server: str,
+        time_zone: str | None,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    ) -> dict:
+        """NTP or the hub's clock, and the hub's zone: see ``write_clock``."""
+
         assert self.client is not None
-        now = datetime.now(UTC)
-        zone = f"<tds:TimeZone><tt:TZ>{posix_tz(time_zone, now)}</tt:TZ></tds:TimeZone>"
-        if ntp:
-            await self.client.call(
-                self.client.device_url,
-                f"{DEVICE_NS}/SetNTP",
-                "<tds:SetNTP><tds:FromDHCP>false</tds:FromDHCP><tds:NTPManual>"
-                f"<tt:Type>DNS</tt:Type><tt:DNSname>{escape(server)}</tt:DNSname>"
-                "</tds:NTPManual></tds:SetNTP>",
-            )
-            body = (
-                "<tds:SetSystemDateAndTime><tds:DateTimeType>NTP</tds:DateTimeType>"
-                f"<tds:DaylightSavings>false</tds:DaylightSavings>{zone}"
-                "</tds:SetSystemDateAndTime>"
-            )
-        else:
-            # Manual: the hub's own clock, as on activation.
-            body = (
-                "<tds:SetSystemDateAndTime><tds:DateTimeType>Manual</tds:DateTimeType>"
-                f"<tds:DaylightSavings>false</tds:DaylightSavings>{zone}"
-                "<tds:UTCDateTime>"
-                f"<tt:Date><tt:Year>{now.year}</tt:Year><tt:Month>{now.month}</tt:Month>"
-                f"<tt:Day>{now.day}</tt:Day></tt:Date>"
-                f"<tt:Time><tt:Hour>{now.hour}</tt:Hour>"
-                f"<tt:Minute>{now.minute}</tt:Minute>"
-                f"<tt:Second>{now.second}</tt:Second></tt:Time>"
-                "</tds:UTCDateTime></tds:SetSystemDateAndTime>"
-            )
-        await self.client.call(
-            self.client.device_url, f"{DEVICE_NS}/SetSystemDateAndTime", body
+        return await write_clock(
+            self.client, ntp=ntp, server=server, time_zone=time_zone, sleep=sleep
         )
+
+    async def zone_offset(
+        self,
+        wanted: int,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    ) -> int | None:
+        """Minutes the camera's local time is east of UTC now; None: unknown."""
+
+        assert self.client is not None
+        return await shown_offset(self.client, wanted, sleep)
 
     # Everything at once ----------------------------------------------------
 
-    async def info(self) -> dict:
+    async def info(self, time_zone: str | None = None) -> dict:
         """Supported features and current values; a failing section is null."""
 
         assert self.client is not None
@@ -755,7 +746,7 @@ class CameraControl:
             with contextlib.suppress(CameraError):
                 result["image"] = await self.image() or None
         with contextlib.suppress(CameraError):
-            result["clock"] = await self.clock()
+            result["clock"] = await self.clock(time_zone)
         return result
 
 

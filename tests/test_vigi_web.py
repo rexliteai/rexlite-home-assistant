@@ -52,6 +52,7 @@ class WebCamera(Camera):
         self.alarm_in = "off"
         self.web_logins = 0
         self.stale_once = False
+        self.zone: dict = {}
         self.ds: list[dict] = []
         self.lpr_para = {
             "same_tri_interval": "300",
@@ -171,6 +172,10 @@ class WebCamera(Camera):
         if "alarm_output" in body:
             assert body["alarm_output"] == {"lpr_manual_alarm": {"output_dev": 1}}
             self.web_gate += 1
+            return {"error_code": 0}
+        if "system" in body and method == "set":
+            # 系統 → 時間 on the camera's page (and its setup wizard).
+            self.zone = dict(body["system"]["basic"])
             return {"error_code": 0}
         if "system" in body:
             assert body == {"method": "do", "system": {"get_user_id": None}}
@@ -323,6 +328,38 @@ class WebApiTests(unittest.TestCase):
             run(web.login())
         self.assertEqual(caught.exception.code, "camera_auth_failed")
         self.assertIn("剩 1 次", caught.exception.message)
+
+    def test_zone_is_written_as_the_page_writes_it(self) -> None:
+        camera = WebCamera()
+        web = web_module.VigiWeb(camera, HOST, PASSWORD)
+        run(web.set_zone("Asia/Taipei", 480))
+        self.assertEqual(
+            camera.zone, {"timezone": "UTC%2B08%3A00", "zone_id": "Asia%2FTaipei"}
+        )
+        self.assertEqual(camera.ds[-1]["method"], "set")
+        # A hub zone the page does not list: the first one it has at that offset.
+        run(web.set_zone("Asia/Ho_Chi_Minh", 420))
+        self.assertEqual(
+            camera.zone, {"timezone": "UTC%2B07%3A00", "zone_id": "Asia%2FBangkok"}
+        )
+
+    def test_page_zones(self) -> None:
+        zone = web_module.page_zone
+        self.assertEqual(zone("Asia/Taipei", 480), ("Asia/Taipei", "UTC+08:00"))
+        self.assertEqual(zone("Asia/Tokyo", 540), ("Asia/Tokyo", "UTC+09:00"))
+        self.assertEqual(zone("Asia/Kolkata", 330), ("Asia/Kolkata", "UTC+05:30"))
+        self.assertEqual(zone("America/Bogota", -300), ("America/Bogota", "UTC-05:00"))
+        # The page writes UTC itself with a minus sign.
+        self.assertEqual(zone("UTC", 0), ("UTC", "UTC-00:00"))
+        # A listed zone goes with the offset the page lists for it (its
+        # standard time), whatever the hub's offset is this season.
+        self.assertEqual(zone("Europe/London", 60), ("Europe/London", "UTC-00:00"))
+        self.assertEqual(zone(None, 480), ("Asia/Hong_Kong", "UTC+08:00"))
+        with self.assertRaises(CameraError) as caught:
+            zone("Australia/Eucla", 525)
+        self.assertEqual(caught.exception.code, "camera_not_supported")
+        every = [z for zones in web_module.PAGE_ZONES.values() for z in zones]
+        self.assertEqual(len(every), len(set(every)))
 
     def test_gate_rule(self) -> None:
         camera = WebCamera()

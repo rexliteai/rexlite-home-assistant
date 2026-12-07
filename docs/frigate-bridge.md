@@ -15,11 +15,11 @@
 | `rexlite/frigate/status` | – | `frigate`（reachable、version、uptime、restream）、`cameras`（camera、label、host、enabled、record、detect、recordDays、eventDays、objects、ptz、fps、online、managed、placeholder）、`job` |
 | `rexlite/frigate/discover` | `seconds`（1–8，預設 3） | `cameras`（host、port、name、hardware、vendor、configured、uninitialized）。在每個區網介面送 ONVIF WS-Discovery；只收宣告 `NetworkVideoTransmitter` 或 ONVIF scope 的回應（排除 Windows／NAS 的 WSD :5357） |
 | `rexlite/frigate/probe` | `host`、`port`、`username`、`password`、`rtspUrl`、`hint` | `device`、`vendor`、`onvif`、`streams`（uri、codec、width、height、ok、error）、`main`、`sub`、`existing`、`suggestedName`、`hints` |
-| `rexlite/frigate/activate` | `host`、`port`（ONVIF，預設 80）、`password`（9–32 字元） | `host`、`username`（`admin`）、`activated`、`clock` |
+| `rexlite/frigate/activate` | `host`、`port`（ONVIF，預設 80）、`password`（9–32 字元） | `host`、`username`（`admin`）、`activated`、`clock`（時鐘有沒有寫成）、`zone`（0.1.72：攝影機的本地時間是否在主機的時區，`true`／`false`／`null` 無法確認／`"page"` 改由攝影機網頁寫入） |
 | `rexlite/frigate/add` | `operationId`（UUID v4）、`name`、`host`、`main`、`sub`、帳密、`mainWidth/Height`、`subWidth/Height`、`record`、`detect`、`ptz`、`onvifPort` | 背景工作 |
 | `rexlite/frigate/job` | `jobId` | 背景工作 |
 | `rexlite/frigate/remove` | `operationId`、`camera` | 背景工作 |
-| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`、`panTilt`、`zoom`、`reported`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds）、`speaker`（0.1.70 起一律 `null`：能不能通話在按「通話」時由 webrtc 的 `talk` 回答）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
+| `rexlite/frigate/camera_info` | `camera` | 攝影機本身的設定（ONVIF）：`host`、`port`、`ptz`（`presets`、`panTilt`、`zoom`、`reported`）、`image`（brightness、saturation、contrast、sharpness 的 value／min／max，`irCut`）、`clock`（ntp、server、timeZone、cameraTime、driftSeconds；0.1.72 起另有 localTime、zoneOffsetMinutes、hubOffsetMinutes，見「時鐘與時區」）、`speaker`（0.1.70 起一律 `null`：能不能通話在按「通話」時由 webrtc 的 `talk` 回答）；不支援的區段為 `null`。也把串流名稱對成目前尺寸（見「串流名稱」） |
 | `rexlite/frigate/webrtc` | `camera`、`offer`（瀏覽器 SDP，含全部 ICE candidates）、`quality`（`main`／`sub`，預設 `sub`）、`talk` | `answer`（go2rtc SDP）、`quality`、`qualities`、`talk`（攝影機有語音回傳通道，收得到麥克風聲音） |
 | `rexlite/frigate/recordings` | `camera`、`start`、`end`（Unix 秒，最多 2 天） | `record`（攝影機目前是否錄影）、`periods`（有錄影的時段 start／end；相隔 5 秒內併成一段）、`events`（Frigate 的警報／偵測：start、end（進行中為 `null`）、severity `alert`／`detection`、objects；最多 200 筆）、`days`（有錄影的日期，主機時區，新到舊） |
 | `rexlite/frigate/playback` | `camera`、`offer`（瀏覽器 SDP，同 `webrtc`）、`start`（想看的時間）、`end`（選填，最多 `start` 後 1 小時） | `answer`、`start`（實際開始的時間：含 `start` 那段錄影的開頭）、`end`、`timeline`（`at`、`start`、`end`：回放第 p 秒是 `start + p − at`） |
@@ -49,7 +49,7 @@
 
 1. 偵測：`POST https://IP/` `{"method":"do","user_management":{"get_encrypt_info":null}}`，`data.code` 為 `-40405` 即未開通。網頁 API 沒有回應開通狀態時（InSight 機型），改問官方 OpenAPI 初始化：`POST https://IP/openapi/initialize` `{"method":"getEncrptInfo"}` 有回傳 `result.encryptInfo.rsakey` 即未開通（只在設定第一組密碼前開放）。`discover` 只對未加入的 TP-Link 攝影機查詢並標 `uninitialized`；`probe` 帳密錯誤時也會查，未開通回 `camera_uninitialized`。攝影機 HTTPS 偶爾斷線，查詢失敗會重試一次。
 2. 開通：有 OpenAPI 初始化時先用它：以攝影機回傳的 RSA 公鑰（SubjectPublicKeyInfo，PKCS#1 v1.5）加密密碼，`{"method":"setPassword","params":{"encrypted_password":…}}`。沒有或失敗、且網頁 API 顯示未開通時，改用網頁的 `{"method":"do","set_password":{…}}`：`username` 為 `admin`，`ciphertext` 是以攝影機網頁內建 RSA 公鑰加密後 base64、URL 編碼的密碼；預設三個安全問題、答案留空，語言設繁體中文（攝影機支援時）。回傳 `method`（`openapi`／`web`）。
-3. 時鐘：以 ONVIF `SetSystemDateAndTime` 寫入中樞時間與時區（`Asia/Taipei` → `UTC-8`），取代攝影機網頁的國家／時區欄位。
+3. 時鐘：以 ONVIF `SetSystemDateAndTime` 寫入中樞時間與時區（`Asia/Taipei` → `UTC-8`），取代攝影機網頁的國家／時區欄位。0.1.72 起寫完會讀回攝影機的本地時間，沒跟上就換寫法，ONVIF 都寫不進去時改由攝影機網頁寫入（見「時鐘與時區」）；結果在回傳的 `zone`。
 4. 記住：開通成功的密碼記在中樞（見「記住攝影機密碼」），接著的 `probe`／`add` 不必再帶密碼。
 
 密碼規則同時符合兩種方式：10–32 個可列印字元，含大寫、小寫、數字、符號，不可有 2 個相同的連續字元或 3 個連續字元（`abc`、`123`），不可含 `admin`；不符時不送出（`camera_weak_password`）。2026-10-23 以 VIGI C540V（韌體 2.2.0）實測網頁方式：開通、時區、ONVIF 與 RTSP 主／子串流皆正常；OpenAPI 初始化依官方文件實作，尚未以實機測試。
@@ -85,9 +85,37 @@ Frigate 0.16 每次 ffmpeg 重開都會漏掉檔案描述元；攝影機串流�
 - `goto`：`GotoPreset` 後等 2.5 秒取一張畫面；`move` 等 0.6 秒。畫面取自 Frigate `latest.jpg`（`X-Cache-Bypass`）。
 - `save_preset` 不帶 `token` 為新增，帶 `token` 為覆寫（目前位置＋新名稱）。
 - `image`：`SetImagingSettings`（`ForcePersistence`），欄位依 ONVIF 順序；`irCut` 為日夜模式：`AUTO`、`ON`（彩色）、`OFF`（黑白／紅外線）。
-- `clock`：`ntp: true` 寫入 NTP 伺服器（預設 `time.stdtime.gov.tw`）並改為 NTP 校時；`false` 以主機時間手動對時。兩者都寫入主機時區。
+- `clock`：`ntp: true` 寫入 NTP 伺服器（預設 `time.stdtime.gov.tw`）並改為 NTP 校時；`false` 以主機時間手動對時。兩者都寫入主機時區，並讀回確認（見下方「時鐘與時區」）。
 - `speaker`（0.1.70 起）：一律 `null`（不確定）。能不能通話只在按「通話」時判斷（見 webrtc 的 `talk`），主機不會為了這個另外連攝影機。平台見到 `null` 照樣顯示「通話」。
   - 0.1.69 用 ONVIF Media `GetAudioOutputs` 判斷，結果不準：南港的 VIGI C540V 有喇叭，卻沒列出任何音訊輸出，主機回 `false`，平台因此不顯示「通話」。已不使用。
+
+### 時鐘與時區（0.1.72）
+
+畫面上印的時間是攝影機的本地時間：它的 UTC 時鐘加上它自己的時區。UTC 時鐘準、時區卻沒設（UTC+0）的攝影機，畫面會慢 8 小時，只看 UTC 時鐘看不出來。所以 `clock` 同時回報兩者：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `cameraTime`、`driftSeconds` | 攝影機的 UTC 時鐘（ISO 8601），以及它比主機快幾秒 |
+| `localTime` | 畫面上印的時間，不帶時區（`2026-12-07T02:49:35`）；攝影機沒回報 `LocalDateTime` 時為 `null` |
+| `zoneOffsetMinutes` | 攝影機的時區：本地時間比它的 UTC 時鐘快幾分鐘（UTC+8 為 `480`）；無法得知時為 `null` |
+| `hubOffsetMinutes` | 主機（Home Assistant）的時區。和 `zoneOffsetMinutes` 不同，就是畫面上的小時不對 |
+| `timeZone` | 攝影機回報的時區字串原文（`GMT-8GMT`、`CST-8`…），只供查問題 |
+
+`camera_control` 的 `clock` 與 `activate` 寫時區的方式：
+
+1. ONVIF 要的是 POSIX TZ，正負號相反（UTC+8 寫成 `-8`）。各家攝影機接受的寫法不同，讀不懂時多半不報錯、留在原本的時區。
+2. 所以每寫一個寫法就讀一次 `GetSystemDateAndTime`，看 `LocalDateTime` 有沒有到主機的時區；還沒到就等 1 秒再讀一次，仍然沒到就換下一個寫法。最多 6 個寫法、最多 20 秒。
+3. 順序：`UTC-8`、攝影機自己回報的寫法換成主機的時區（`GMT+0GMT` → `GMT-8GMT`）、`CST-8`、`GMT-8`、`GMT-08:00`、正負號照日常寫的 `UTC+08:00`。攝影機回報的時區和本地時間看得出它怎麼寫正負號時，先寫它自己的寫法，且只寫同一種正負號。
+4. 寫完跑到相反的時區（把 `UTC-8` 讀成 UTC−8）時，依它這時回報的寫法換成另一種正負號。
+5. 都沒到：本地時間沒動過的留下第一個寫法；動過但沒對的寫回原本的時區。
+6. TP-Link VIGI／InSight 且 Frigate 用的帳號是 `admin` 時，再用攝影機網頁自己的方式寫：`{"method":"set","system":{"basic":{"timezone":"UTC%2B08%3A00","zone_id":"Asia%2FTaipei"}}}`（兩個值都 URL 編碼；主機的時區不在網頁的清單時，用清單裡同一個時差的第一個時區），寫完再讀回確認。
+7. 攝影機不回報 `LocalDateTime` 時無法確認，只寫一次 `UTC-8`。
+
+`clock` 回傳的 `zone`：`wantedMinutes`（主機的時區）、`applied`（`true`／`false`／`null` 無法確認）、`tried`（每個寫法的 `tz` 與寫完後的 `offsetMinutes`，被拒絕的是 `refused: true`）、`page`（有試網頁時：`written`，或 `not_admin`、`camera_web_unsupported`、`camera_auth_failed` 等原因）、`pageOffsetMinutes`。平台在 `applied` 為 `false` 時提示到攝影機網頁設定時區。
+
+主機自己的時區不對時（Home Assistant 設成 UTC），攝影機會被對到那個時區：先改主機的時區再對時。
+
+2026-12-07 只以辦公室的 InSight LPR345Z 驗證過讀取（回報 `GMT-8GMT` 與 `LocalDateTime`）；實機寫入尚未測試。
 
 ### webrtc（即時影像與通話）
 

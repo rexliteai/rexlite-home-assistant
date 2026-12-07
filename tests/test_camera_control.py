@@ -5,14 +5,18 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import hashlib
 import importlib.util
 import json
 import re
 import sys
 import types
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, unquote, urlsplit
+from xml.sax.saxutils import unescape
 
 import yaml
 
@@ -29,6 +33,7 @@ for name in ("camera_probe", "vigi_setup", "camera_control", "frigate_bridge"):
     spec.loader.exec_module(module)
 control_module = sys.modules[f"{package.__name__}.camera_control"]
 bridge_module = sys.modules[f"{package.__name__}.frigate_bridge"]
+clock_module = sys.modules[f"{package.__name__}.camera_clock"]
 CameraError = sys.modules[f"{package.__name__}.camera_probe"].CameraError
 
 CAMERA = "m6d459e1198784b8fa0eec25491d50018"
@@ -155,6 +160,44 @@ class Response:
         )
 
 
+def reads_posix(text: str) -> int | None:
+    """Minutes east of UTC a POSIX TZ names: ``CST-8`` → 480."""
+
+    found = re.fullmatch(
+        r"(?:<[^>]+>|[A-Za-z]+)([+-]?)(\d{1,2})(?::(\d{2}))?(?::\d{2})?[^,]*", text
+    )
+    if not found:
+        return None
+    minutes = int(found.group(2)) * 60 + int(found.group(3) or 0)
+    return minutes if found.group(1) == "-" else -minutes
+
+
+def reads_gmt_only(text: str) -> int | None:
+    """A camera that reads only the spelling it writes itself (``GMT-8GMT``)."""
+
+    return reads_posix(text) if text.startswith("GMT") else None
+
+
+def reads_everyday(text: str) -> int | None:
+    """A camera that takes ``UTC+08:00`` as UTC+8 and nothing shorter."""
+
+    found = re.fullmatch(r"(?:UTC|GMT)([+-])(\d{2}):(\d{2})", text)
+    if not found:
+        return None
+    minutes = int(found.group(2)) * 60 + int(found.group(3))
+    return minutes if found.group(1) == "+" else -minutes
+
+
+def reads_nothing(_text: str) -> int | None:
+    return None
+
+
+def gmt_spelling(minutes: int) -> str:
+    """TP-Link InSight's own spelling, as an LPR345Z reports UTC+8."""
+
+    return f"GMT{'-' if minutes >= 0 else '+'}{abs(minutes) // 60}GMT"
+
+
 class Site:
     """A VIGI-like ONVIF camera (port 2020) and the hub's Frigate (5050)."""
 
@@ -187,6 +230,28 @@ class Site:
             "IrCutFilter": "AUTO",
         }
         self.clock_mode = "Manual"
+        # The camera's UTC clock; a manual SetSystemDateAndTime moves it.
+        self.utc = datetime(2025, 9, 4, 1, 2, 3)
+        # The zone it reports, and the one its picture really shows.
+        self.tz = "UTC-8"
+        self.zone = 480
+        # LocalDateTime is optional in ONVIF: False leaves it out.
+        self.local_time = True
+        # Which TZ spellings the camera understands; others leave its zone.
+        self.reads_tz = reads_posix
+        # How it reports a zone it understood; None: as it was written.
+        self.spells_tz = None
+        # It keeps a spelling it could not read as its reported zone.
+        self.keeps_unread_tz = False
+        # It answers a spelling it cannot read with a fault.
+        self.tz_fault = False
+        # Reads that still show the old zone after a write.
+        self.zone_lag = 0
+        self.zone_next: int | None = None
+        # The camera's own web page API on 443, as a TP-Link VIGI / InSight
+        # has it; False: another maker's page, which answers HTML.
+        self.page = False
+        self.page_calls: list[dict] = []
         self.encoders = [
             {"w": 2560, "h": 1440, "fps": 15, "kbps": 2048},
             {"w": 640, "h": 360, "fps": 15, "kbps": 512},
@@ -209,6 +274,8 @@ class Site:
 
     def request(self, method: str, url, **kwargs):
         parts = urlsplit(str(url))
+        if parts.scheme == "https":
+            return self.web_page(parts.path, json.loads(kwargs["data"]))
         if parts.port == 5050:
             if parts.path == "/api/version":
                 return Response(200, "0.17.1-416a9b7")
@@ -262,15 +329,7 @@ class Site:
         name = action.group(1).rsplit("/", 1)[-1]
         self.actions.append((name, body))
         if name == "GetSystemDateAndTime":
-            return self.reply(
-                f"<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime>"
-                f"<tt:DateTimeType>{self.clock_mode}</tt:DateTimeType>"
-                "<tt:TimeZone><tt:TZ>UTC-8</tt:TZ></tt:TimeZone><tt:UTCDateTime>"
-                "<tt:Date><tt:Year>2025</tt:Year><tt:Month>9</tt:Month><tt:Day>4</tt:Day>"
-                "</tt:Date><tt:Time><tt:Hour>1</tt:Hour><tt:Minute>2</tt:Minute>"
-                "<tt:Second>3</tt:Second></tt:Time></tt:UTCDateTime>"
-                "</tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse>"
-            )
+            return self.system_date_and_time()
         if self.password not in (PASSWORD,) or "Username>admin<" not in body:
             return Response(400, ENVELOPE.format("<s:Fault>NotAuthorized</s:Fault>"))
         handler = getattr(self, f"on_{name}", None)
@@ -282,6 +341,65 @@ class Site:
 
     def reply(self, inner: str):
         return Response(200, ENVELOPE.format(inner))
+
+    def web_page(self, path: str, body: dict):
+        """The page's JSON API: sign in, then ``set`` the zone the page's way."""
+
+        if not self.page:
+            return Response(200, "<html><body>IP Camera</body></html>")
+        if path == "/":
+            if "user_management" in body:
+                offer = {
+                    "code": -40407,
+                    "encrypt_type": ["1"],
+                    "key": "key",
+                    "nonce": "nonce",
+                    "passwdType": "md5",
+                }
+                return Response(200, json.dumps({"data": offer, "error_code": -40401}))
+            secret = hashlib.md5(f"TPCQ75NF2Y:{self.password}".encode()).hexdigest()
+            login = body["login"]
+            if (login["username"], login["password"]) != ("admin", secret.upper()):
+                refused = {"data": {"code": -40401, "time": 4}, "error_code": -40401}
+                return Response(200, json.dumps(refused))
+            return Response(200, json.dumps({"stok": "page-stok", "error_code": 0}))
+        assert path == "/stok=page-stok/ds", path
+        self.page_calls.append(body)
+        written = unquote(body["system"]["basic"]["timezone"])
+        sign, hours, minutes = re.fullmatch(r"UTC([+-])(\d\d):(\d\d)", written).groups()
+        zone = (int(hours) * 60 + int(minutes)) * (1 if sign == "+" else -1)
+        self.tz, self.zone_next = gmt_spelling(zone), zone
+        return Response(200, json.dumps({"error_code": 0}))
+
+    def system_date_and_time(self):
+        if self.zone_next is not None:
+            if self.zone_lag:
+                self.zone_lag -= 1
+            else:
+                self.zone, self.zone_next = self.zone_next, None
+
+        def moment(tag: str, at: datetime) -> str:
+            return (
+                f"<tt:{tag}><tt:Time><tt:Hour>{at.hour}</tt:Hour>"
+                f"<tt:Minute>{at.minute}</tt:Minute>"
+                f"<tt:Second>{at.second}</tt:Second></tt:Time>"
+                f"<tt:Date><tt:Year>{at.year}</tt:Year><tt:Month>{at.month}</tt:Month>"
+                f"<tt:Day>{at.day}</tt:Day></tt:Date></tt:{tag}>"
+            )
+
+        local = (
+            moment("LocalDateTime", self.utc + timedelta(minutes=self.zone))
+            if self.local_time
+            else ""
+        )
+        return self.reply(
+            "<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime>"
+            f"<tt:DateTimeType>{self.clock_mode}</tt:DateTimeType>"
+            "<tt:DaylightSavings>false</tt:DaylightSavings>"
+            f"<tt:TimeZone><tt:TZ>{self.tz}</tt:TZ></tt:TimeZone>"
+            f"{moment('UTCDateTime', self.utc)}{local}"
+            "</tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse>"
+        )
 
     def stream(self, name: str) -> dict:
         """go2rtc's JSON for a restream: medias only while a call keeps it open."""
@@ -523,8 +641,33 @@ class Site:
         return self.reply("<tds:SetNTPResponse/>")
 
     def on_SetSystemDateAndTime(self, body):
+        spelling = unescape(re.search(r"<tt:TZ>([^<]*)</tt:TZ>", body).group(1))
+        minutes = self.reads_tz(spelling)
+        if minutes is None and self.tz_fault:
+            return Response(400, ENVELOPE.format("<s:Fault>InvalidTimeZone</s:Fault>"))
         self.clock_mode = re.search(r"DateTimeType>([^<]+)<", body).group(1)
+        written = [
+            int(re.search(rf"<tt:{part}>(\d+)</tt:{part}>", body).group(1))
+            for part in ("Year", "Month", "Day", "Hour", "Minute", "Second")
+            if f"<tt:{part}>" in body
+        ]
+        if len(written) == 6:
+            self.utc = datetime(*written)
+        if minutes is not None:
+            self.tz = self.spells_tz(minutes) if self.spells_tz else spelling
+            self.zone_next = minutes
+        elif self.keeps_unread_tz:
+            self.tz = spelling
         return self.reply("<tds:SetSystemDateAndTimeResponse/>")
+
+    def zones_written(self) -> list[str]:
+        """The TZ of every SetSystemDateAndTime so far, in order."""
+
+        return [
+            unescape(re.search(r"<tt:TZ>([^<]*)</tt:TZ>", body).group(1))
+            for action, body in self.actions
+            if action == "SetSystemDateAndTime"
+        ]
 
 
 def bridge(site: Site):
@@ -880,9 +1023,336 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             "<tt:TZ>UTC-8</tt:TZ>", dict(site.actions)["SetSystemDateAndTime"]
         )
+        self.assertNotIn("<tt:Year>", dict(site.actions)["SetSystemDateAndTime"])
         await b.camera_control({"camera": CAMERA, "op": "clock", "ntp": False})
         self.assertEqual(site.clock_mode, "Manual")
-        self.assertIn("<tt:Year>", site.actions[-3][1])
+        self.assertIn("<tt:Year>", dict(site.actions)["SetSystemDateAndTime"])
+        # One write each: the camera's local time was already in the hub's zone.
+        self.assertEqual(site.zones_written(), ["UTC-8", "UTC-8"])
+
+    async def test_info_gives_the_time_the_picture_shows(self):
+        # A camera whose zone was never set: its UTC clock is right, but the
+        # picture prints UTC (南港展覽館 InSight S385, 2026-12-07).
+        site = Site()
+        site.tz, site.zone = "GMT+0GMT", 0
+        clock = (await bridge(site).camera_info({"camera": CAMERA}))["clock"]
+        self.assertEqual(clock["cameraTime"], "2025-09-04T01:02:03+00:00")
+        self.assertEqual(clock["localTime"], "2025-09-04T01:02:03")
+        self.assertEqual(
+            (clock["zoneOffsetMinutes"], clock["hubOffsetMinutes"]), (0, 480)
+        )
+        self.assertEqual(clock["timeZone"], "GMT+0GMT")
+        site.zone = 480
+        clock = (await bridge(site).camera_info({"camera": CAMERA}))["clock"]
+        self.assertEqual(clock["localTime"], "2025-09-04T09:02:03")
+        self.assertEqual(clock["zoneOffsetMinutes"], 480)
+
+    async def test_info_without_local_time_leaves_the_zone_unknown(self):
+        site = Site()
+        site.local_time = False
+        clock = (await bridge(site).camera_info({"camera": CAMERA}))["clock"]
+        self.assertEqual(clock["cameraTime"], "2025-09-04T01:02:03+00:00")
+        self.assertIsNone(clock["localTime"])
+        self.assertIsNone(clock["zoneOffsetMinutes"])
+        self.assertEqual(clock["hubOffsetMinutes"], 480)
+
+    async def sync(self, site: Site, *, ntp: bool = False) -> dict:
+        result = await bridge(site).camera_control(
+            {"camera": CAMERA, "op": "clock", "ntp": ntp}
+        )
+        return result["clock"]
+
+    async def test_sync_moves_a_camera_that_prints_utc_to_the_hub_zone(self):
+        site = Site()
+        site.tz, site.zone = "UTC0", 0
+        clock = await self.sync(site)
+        self.assertEqual(site.zones_written(), ["UTC-8"])
+        self.assertEqual(clock["zone"]["applied"], True)
+        self.assertEqual(clock["zone"]["wantedMinutes"], 480)
+        self.assertEqual(
+            clock["zone"]["tried"], [{"tz": "UTC-8", "offsetMinutes": 480}]
+        )
+        self.assertEqual(clock["zoneOffsetMinutes"], 480)
+        # The picture now shows the hub's time, eight hours past its UTC clock.
+        shown = datetime.fromisoformat(clock["localTime"])
+        self.assertEqual(shown - site.utc, timedelta(hours=8))
+        self.assertLess(
+            abs(site.utc - datetime.now(UTC).replace(tzinfo=None)), timedelta(seconds=5)
+        )
+        self.assertLess(abs(clock["driftSeconds"]), 5)
+
+    async def test_sync_tries_spellings_until_the_local_time_is_right(self):
+        # Reads only the spelling it writes itself; another one is answered
+        # without a fault and changes nothing.
+        site = Site()
+        site.reads_tz, site.spells_tz = reads_gmt_only, gmt_spelling
+        site.tz, site.zone = "GMT+0GMT", 0
+        clock = await self.sync(site)
+        self.assertEqual(site.zones_written(), ["UTC-8", "GMT-8GMT"])
+        self.assertEqual(
+            clock["zone"]["tried"],
+            [
+                {"tz": "UTC-8", "offsetMinutes": 0},
+                {"tz": "GMT-8GMT", "offsetMinutes": 480},
+            ],
+        )
+        self.assertEqual(clock["zone"]["applied"], True)
+        self.assertEqual(
+            (clock["timeZone"], clock["zoneOffsetMinutes"]), ("GMT-8GMT", 480)
+        )
+
+    async def test_sync_with_ntp_checks_the_zone_too(self):
+        site = Site()
+        site.reads_tz, site.spells_tz = reads_gmt_only, gmt_spelling
+        site.tz, site.zone = "GMT+0GMT", 0
+        clock = await self.sync(site, ntp=True)
+        self.assertEqual(site.zones_written(), ["UTC-8", "GMT-8GMT"])
+        self.assertEqual((clock["ntp"], clock["zoneOffsetMinutes"]), (True, 480))
+        # NTP keeps the camera's own clock: only the mode and zone are written.
+        self.assertEqual(site.utc, datetime(2025, 9, 4, 1, 2, 3))
+        self.assertEqual([a for a, _ in site.actions].count("SetNTP"), 1)
+
+    async def test_sync_writes_a_cameras_own_spelling_first_when_it_shows_one(self):
+        # GMT+09:00 beside a local time nine hours ahead: the everyday sign.
+        site = Site()
+        site.reads_tz = reads_everyday
+        site.tz, site.zone = "GMT+09:00", 540
+        clock = await self.sync(site)
+        self.assertEqual(site.zones_written(), ["GMT+08:00"])
+        self.assertEqual(clock["zone"]["applied"], True)
+
+    async def test_sync_turns_to_the_everyday_sign_once_the_camera_shows_it(self):
+        site = Site()
+        site.reads_tz = reads_everyday
+        site.tz, site.zone = "UTC+00:00", 0
+        clock = await self.sync(site)
+        # UTC-08:00 put it eight hours behind UTC: it reads the sign the
+        # everyday way, so no further POSIX spelling is written.
+        self.assertEqual(site.zones_written(), ["UTC-8", "UTC-08:00", "UTC+08:00"])
+        self.assertEqual(
+            [t["offsetMinutes"] for t in clock["zone"]["tried"]], [0, -480, 480]
+        )
+        self.assertEqual(clock["zone"]["applied"], True)
+        self.assertEqual(clock["zoneOffsetMinutes"], 480)
+
+    async def test_sync_puts_back_the_zone_of_a_camera_it_only_moved_wrong(self):
+        # Reads one spelling, the mirrored way, and its own.
+        site = Site()
+        site.reads_tz = {"UTC-8": -480, "GMT+0GMT": 0}.get
+        site.tz, site.zone = "GMT+0GMT", 0
+        clock = await self.sync(site)
+        written = site.zones_written()
+        self.assertEqual(written[:2], ["UTC-8", "UTC+8"])
+        self.assertEqual(written[-1], "GMT+0GMT")
+        self.assertEqual(clock["zone"]["applied"], False)
+        self.assertEqual(
+            clock["zone"]["tried"][0], {"tz": "UTC-8", "offsetMinutes": -480}
+        )
+        # Not left sixteen hours from the hub: as it was found.
+        self.assertEqual(
+            (clock["timeZone"], clock["zoneOffsetMinutes"]), ("GMT+0GMT", 0)
+        )
+
+    async def test_sync_stops_trying_spellings_on_a_slow_camera(self):
+        site = Site()
+        site.reads_tz, site.keeps_unread_tz = reads_nothing, True
+        site.tz, site.zone = "GMT+0GMT", 0
+        ticks = iter(range(0, 10_000, 15))
+        with mock.patch.object(clock_module, "_monotonic", lambda: next(ticks)):
+            clock = await self.sync(site)
+        # 15 s a spelling: the third would start past the 20 s budget.
+        self.assertEqual(site.zones_written(), ["UTC-8", "GMT-8GMT", "UTC-8"])
+        self.assertEqual(len(clock["zone"]["tried"]), 2)
+        self.assertEqual(clock["zone"]["applied"], False)
+
+    async def test_sync_says_when_no_spelling_moves_the_local_time(self):
+        site = Site()
+        site.reads_tz, site.keeps_unread_tz = reads_nothing, True
+        site.tz, site.zone = "GMT+0GMT", 0
+        clock = await self.sync(site)
+        written = site.zones_written()
+        self.assertEqual(
+            written[:-1],
+            ["UTC-8", "GMT-8GMT", "CST-8", "GMT-8", "GMT-08:00", "GMT+8GMT"],
+        )
+        # The spelling every earlier version wrote is the one left behind.
+        self.assertEqual(written[-1], "UTC-8")
+        self.assertEqual(clock["zone"]["applied"], False)
+        self.assertEqual([t["offsetMinutes"] for t in clock["zone"]["tried"]], [0] * 6)
+        self.assertEqual((clock["timeZone"], clock["zoneOffsetMinutes"]), ("UTC-8", 0))
+        # Its page is not a TP-Link one: nothing more to try.
+        self.assertEqual(clock["zone"]["page"], "camera_web_unsupported")
+        # The clock itself was set all the same.
+        self.assertLess(abs(clock["driftSeconds"]), 5)
+
+    async def test_sync_writes_the_zone_as_the_cameras_page_does_when_onvif_cannot(
+        self,
+    ):
+        # An InSight whose ONVIF takes the time but no zone, in any spelling.
+        site = Site()
+        site.reads_tz, site.page = reads_nothing, True
+        site.tz, site.zone = "GMT+0GMT", 0
+        clock = await self.sync(site)
+        self.assertEqual(len(site.zones_written()), 7)
+        self.assertEqual(
+            site.page_calls,
+            [
+                {
+                    "method": "set",
+                    "system": {
+                        "basic": {
+                            "timezone": "UTC%2B08%3A00",
+                            "zone_id": "Asia%2FTaipei",
+                        }
+                    },
+                }
+            ],
+        )
+        zone = clock["zone"]
+        self.assertEqual(
+            (zone["applied"], zone["page"], zone["pageOffsetMinutes"]),
+            (True, "written", 480),
+        )
+        self.assertEqual(
+            (clock["timeZone"], clock["zoneOffsetMinutes"]), ("GMT-8GMT", 480)
+        )
+        self.assertNotIn(PASSWORD, json.dumps(clock))
+
+    async def test_sync_does_not_open_the_page_when_onvif_set_the_zone(self):
+        site = Site()
+        site.page = True
+        site.tz, site.zone = "GMT+0GMT", 0
+        clock = await self.sync(site)
+        self.assertEqual(site.page_calls, [])
+        self.assertNotIn("page", clock["zone"])
+
+    async def test_page_is_not_tried_with_another_users_password(self):
+        # Only admin signs in to the page; a wrong login counts toward a lock.
+        site = Site()
+        site.page = True
+        control = types.SimpleNamespace(
+            access={"host": "192.168.2.170", "username": "viewer", "password": "x"}
+        )
+        report = {"wantedMinutes": 480, "applied": False, "tried": []}
+        result = await bridge(site)._zone_by_page(CAMERA, control, report)
+        self.assertEqual(result, {**report, "page": "not_admin"})
+        self.assertEqual(site.actions, [])
+        self.assertEqual(site.page_calls, [])
+
+    async def test_page_refusing_the_password_leaves_the_zone_as_reported(self):
+        # The page's password was changed by hand: Frigate's no longer signs in.
+        site = Site()
+        site.page = True
+        control = types.SimpleNamespace(
+            access={
+                "host": "192.168.2.170",
+                "username": "admin",
+                "password": "changed-by-hand",
+            }
+        )
+        report = {"wantedMinutes": 480, "applied": False, "tried": []}
+        result = await bridge(site)._zone_by_page(CAMERA, control, report)
+        self.assertEqual(result, {**report, "page": "camera_auth_failed"})
+        self.assertEqual(site.page_calls, [])
+
+    async def test_activation_writes_the_zone_as_the_page_does_when_onvif_cannot(self):
+        site = Site()
+        site.page = True
+        site.tz, site.zone = "GMT+0GMT", 0
+        b = bridge(site)
+
+        async def activate(session, host, password, **kwargs):
+            return {
+                "host": host,
+                "username": "admin",
+                "activated": True,
+                "clock": True,
+                "zone": zone,
+                "method": "web",
+            }
+
+        saved = bridge_module.vigi_activate
+        bridge_module.vigi_activate = activate
+        try:
+            zone = False
+            failed = await b.activate({"host": "192.168.2.170", "password": PASSWORD})
+            calls = len(site.page_calls)
+            zone = True
+            fine = await b.activate({"host": "192.168.2.170", "password": PASSWORD})
+        finally:
+            bridge_module.vigi_activate = saved
+        self.assertEqual((failed["zone"], calls), ("page", 1))
+        self.assertEqual(
+            site.page_calls[0]["system"]["basic"]["zone_id"], "Asia%2FTaipei"
+        )
+        # A zone that took over ONVIF needs nothing from the page.
+        self.assertEqual((fine["zone"], len(site.page_calls)), (True, 1))
+
+    async def test_sync_writes_once_when_the_camera_reports_no_local_time(self):
+        site = Site()
+        site.local_time = False
+        site.reads_tz = reads_nothing
+        clock = await self.sync(site)
+        self.assertEqual(site.zones_written(), ["UTC-8"])
+        self.assertIsNone(clock["zone"]["applied"])
+        self.assertEqual(
+            clock["zone"]["tried"], [{"tz": "UTC-8", "offsetMinutes": None}]
+        )
+        self.assertIsNone(clock["zoneOffsetMinutes"])
+
+    async def test_sync_passes_over_a_spelling_the_camera_refuses(self):
+        site = Site()
+        site.reads_tz, site.spells_tz, site.tz_fault = (
+            reads_gmt_only,
+            gmt_spelling,
+            True,
+        )
+        site.tz, site.zone = "GMT+0GMT", 0
+        clock = await self.sync(site)
+        self.assertEqual(
+            clock["zone"]["tried"],
+            [
+                {"tz": "UTC-8", "refused": True},
+                {"tz": "GMT-8GMT", "offsetMinutes": 480},
+            ],
+        )
+        self.assertEqual(clock["zone"]["applied"], True)
+
+    async def test_sync_fails_when_the_camera_refuses_every_spelling(self):
+        site = Site()
+        site.reads_tz, site.tz_fault = reads_nothing, True
+        with self.assertRaises(CameraError) as caught:
+            await self.sync(site)
+        self.assertEqual(caught.exception.code, "camera_onvif_failed")
+        # A camera already in UTC+8 the POSIX way: only POSIX spellings.
+        self.assertEqual(site.zones_written(), ["UTC-8", "CST-8", "GMT-8", "GMT-08:00"])
+        # Nothing was accepted: the camera's clock is as it was.
+        self.assertEqual(site.utc, datetime(2025, 9, 4, 1, 2, 3))
+
+    async def test_sync_waits_for_a_camera_that_moves_its_local_time_late(self):
+        site = Site()
+        site.tz, site.zone, site.zone_lag = "UTC0", 0, 1
+        clock = await self.sync(site)
+        self.assertEqual(site.zones_written(), ["UTC-8"])
+        self.assertEqual(
+            clock["zone"]["tried"], [{"tz": "UTC-8", "offsetMinutes": 480}]
+        )
+
+    async def test_sync_signs_later_requests_with_the_new_camera_time(self):
+        # The camera's clock jumps a year ahead on the first write; a token
+        # still carrying the old time would be rejected by a real camera.
+        site = Site()
+        site.reads_tz, site.spells_tz = reads_gmt_only, gmt_spelling
+        site.tz, site.zone = "GMT+0GMT", 0
+        await self.sync(site)
+        writes = [
+            body for action, body in site.actions if action == "SetSystemDateAndTime"
+        ]
+        created = [
+            re.search(r"<Created[^>]*>([^<]+)<", body).group(1) for body in writes
+        ]
+        self.assertTrue(created[0].startswith("2025-09-04T01:02:"))
+        self.assertTrue(created[1].startswith(str(datetime.now(UTC).year)))
 
     async def test_quality_lists_supported_sizes_and_rewrites_encoder(self):
         site = Site()

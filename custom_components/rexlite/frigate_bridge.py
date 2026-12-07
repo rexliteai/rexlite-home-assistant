@@ -115,6 +115,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
+from .camera_clock import offset_minutes
 from .camera_control import (
     DEFAULT_NTP,
     DIRECTIONS,
@@ -147,6 +148,7 @@ from .vigi_openapi import (
     VIDEO_CODES,
     VigiOpenApi,
 )
+from .vigi_setup import USERNAME as VIGI_USERNAME
 from .vigi_setup import vigi_activate, vigi_state
 from .vigi_web import VigiWeb, merge_rows, plan_sync, zone_of
 
@@ -1574,6 +1576,13 @@ class FrigateBridge:
             )
         except CameraError as err:
             raise FrigateError(err.code, err.message) from None
+        if result.get("zone") is False:
+            # No ONVIF spelling of the zone took: write it as the page does.
+            with contextlib.suppress(CameraError):
+                zone = self.time_zone()
+                web = VigiWeb(self.session, result["host"], password)
+                await web.set_zone(zone, offset_minutes(zone))
+                result["zone"] = "page"
         # The password the platform generated: remembered for every later step.
         await self.remember(result["host"], result["username"], password, "activate")
         return {**result, "remembered": True}
@@ -2224,7 +2233,7 @@ class FrigateBridge:
         camera = str(msg.get("camera") or "")
         async with self.camera_locks.setdefault(camera, asyncio.Lock()):
             api, control, raw = await self._control(camera)
-            info = await control.info()
+            info = await control.info(self.time_zone())
             self.ptz_axes[camera] = info["ptz"] or {}
             # Also catches 畫質 changed on the camera's own page or app.
             await self._name_live_streams(api, raw, camera, control, info["quality"])
@@ -2233,6 +2242,34 @@ class FrigateBridge:
             # to ask. ONVIF's list of audio outputs is not used either: the
             # VIGI C540V has a speaker yet lists none, so 0.1.69 said False.
             return {"camera": camera, **info, "speaker": None}
+
+    async def _zone_by_page(
+        self, camera: str, control: CameraControl, zone: dict
+    ) -> dict:
+        """Write the hub's zone the way the camera's own web page does.
+
+        For a TP-Link VIGI / InSight whose local time no ONVIF spelling moved.
+        ``page`` in the result says how it went: ``written``, or the reason it
+        was not. Its password is the one Frigate uses, and only ``admin``'s
+        signs in to the page: another user's would count as a failed login.
+        """
+
+        access, wanted = control.access, zone["wantedMinutes"]
+        if access.get("username") != VIGI_USERNAME:
+            return {**zone, "page": "not_admin"}
+        try:
+            async with self.web_locks.setdefault(camera, asyncio.Lock()):
+                web = VigiWeb(self.session, access["host"], access["password"])
+                await web.set_zone(self.time_zone(), wanted)
+        except CameraError as err:
+            return {**zone, "page": err.code}
+        shown = await control.zone_offset(wanted, self.sleep)
+        return {
+            **zone,
+            "applied": None if shown is None else shown == wanted,
+            "page": "written",
+            "pageOffsetMinutes": shown,
+        }
 
     def _busy(self) -> bool:
         """A camera job runs; it may be rewriting or restarting Frigate."""
@@ -2418,13 +2455,21 @@ class FrigateBridge:
                     raw, camera, matched, profile, before
                 )
             elif op == "clock":
-                await control.set_clock(
+                zone = await control.set_clock(
                     bool(msg.get("ntp")),
                     str(msg.get("server") or DEFAULT_NTP),
                     self.time_zone(),
+                    self.sleep,
                 )
+                if zone["applied"] is False:
+                    zone = await self._zone_by_page(camera, control, zone)
                 await self.sleep(1)
-                result["clock"] = await control.clock()
+                # ``zone``: the spellings written and what the camera's local
+                # time then showed (``applied`` false: none of them took).
+                result["clock"] = {
+                    **await control.clock(self.time_zone()),
+                    "zone": zone,
+                }
             else:
                 raise FrigateError("frigate_invalid_request", "不支援的攝影機操作")
             return result

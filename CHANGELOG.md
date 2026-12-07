@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.1.72
+
+- **修正：攝影機畫面左上角的時間和運營平台顯示的「攝影機時間」差 8 小時。**
+  - 南港展覽館的 TP-Link InSight S385：畫面印 `02:49:35`，平台「時間」分頁顯示 `10:49:06`。
+  - 畫面上印的是攝影機的本地時間：它的 UTC 時鐘加上它自己的時區。這台的 UTC 時鐘是準的，時區卻是 UTC+0。
+  - `camera_info` 以前只回 UTC 時鐘（`cameraTime`），平台用瀏覽器的時區換算，所以平台上看不出時區錯了。
+  - 主機以前只把時區寫成 `UTC-8` 一次，沒有讀回來確認。攝影機讀不懂這個寫法時不會報錯，只是留在原本的時區。
+- `clock`（`camera_info`，以及 `camera_control` 的 `clock` 回傳）多三個欄位，原有的 `ntp`、`server`、`timeZone`、`cameraTime`、`driftSeconds` 不變：
+  - `localTime`：畫面上印的時間，攝影機的本地時間、不帶時區（`2026-12-07T02:49:35`）。
+  - `zoneOffsetMinutes`：攝影機的時區，本地時間比它自己的 UTC 時鐘快幾分鐘（UTC+8 為 `480`）。
+  - `hubOffsetMinutes`：主機的時區。和 `zoneOffsetMinutes` 不同，就是畫面上的小時不對。
+  - 攝影機沒回報 `LocalDateTime` 時，`localTime` 與 `zoneOffsetMinutes` 為 `null`。
+- `camera_control` 的 `clock`（對時／儲存，手動與 NTP 都一樣）寫入時區後讀回攝影機的本地時間，沒跟上就換一個寫法再寫，最多 6 個、最多花 20 秒：
+  - 順序：`UTC-8`（以前唯一寫的）、攝影機自己回報的寫法換成主機的時區（InSight 回報 `GMT+0GMT` → `GMT-8GMT`）、`CST-8`、`GMT-8`、`GMT-08:00`，最後是正負號照日常寫的（`UTC+08:00`）。
+  - 攝影機回報的時區和它的本地時間看得出正負號怎麼寫時（`GMT-9GMT` 而本地時間快 9 小時），先寫它自己的寫法，而且只寫同一種正負號。
+  - 寫了之後跑到相反的時區（把 `UTC-8` 讀成 UTC−8）：依它這時回報的寫法改用另一種正負號，不再寫會讓它跑錯的寫法。
+  - 攝影機回 fault 拒絕某個寫法時跳過它；全部被拒絕才回 `camera_onvif_failed`。
+  - 都沒跟上時：本地時間從頭到尾沒動過的，留下第一個寫法（和以前一樣）；動過但沒有一次對的，寫回它原本的時區。
+  - 攝影機不回報 `LocalDateTime` 時無法確認，只寫一次 `UTC-8`，和以前一樣。
+- ONVIF 寫不進時區時，TP-Link VIGI／InSight 改用攝影機網頁自己的方式寫（`set` `system.basic` 的 `timezone`／`zone_id`，例如 `UTC+08:00`／`Asia/Taipei`），再讀回確認。只在 Frigate 用的帳號是 `admin` 時才試，其他帳號登入網頁會被算成一次登入失敗。
+- `clock` 回傳多一個 `zone`：
+  - `wantedMinutes`：主機的時區。
+  - `applied`：`true` 攝影機的本地時間已在主機的時區；`false` 沒有一個寫法生效；`null` 攝影機不回報本地時間，無法確認。
+  - `tried`：寫過的每個寫法（`tz`）和寫完後攝影機的時區（`offsetMinutes`）；被拒絕的是 `refused: true`。
+  - `page`（有試網頁時才有）：`written`，或沒寫成的原因（`not_admin`、`camera_web_unsupported`、`camera_auth_failed`…）；`pageOffsetMinutes` 是網頁寫完後讀到的時區。
+- `activate`（VIGI 開通）的時鐘同樣寫到本地時間跟上為止。回傳多一個 `zone`：`true`、`false`、`null`（無法確認），或 `"page"`（ONVIF 寫不進去，已改由網頁寫入）。`clock` 仍是「時鐘有沒有寫成」。
+- 對時後的 ONVIF 請求改用攝影機的新時間簽 WS-Security：時鐘差很多的攝影機，對時後第一個請求帶的還是舊時間，可能被拒絕。讀時鐘被拒絕時改用不帶驗證的請求再讀一次（`GetSystemDateAndTime` 本來就不需要驗證）。
+- `posix_tz` 從 `vigi_setup.py` 搬到新的 `camera_clock.py`，讀寫時鐘都在這個檔案。
+- 尚未驗證：實機沒有測過寫入。辦公室的 InSight LPR345Z 只做了讀取：它回報 `GMT-8GMT` 與 `LocalDateTime`，所以讀回確認在 InSight 上可行；S385 接受哪一種寫法、需不需要走網頁，要等南港主機更新後按一次「對時」，由回傳的 `zone.tried` 看得出來。
+- 主機的時區本身不對（Home Assistant 設成 UTC）時，攝影機會被對到那個時區，`zoneOffsetMinutes` 與 `hubOffsetMinutes` 相同；先在運營平台「主機資訊 › 時區」改主機的時區，再對時。
+- 測試：
+  - 測試替身的攝影機會回 `LocalDateTime`，可以設定它讀得懂哪些寫法、怎麼回報自己的時區、晚一拍才換時區、拒絕寫法、以及有沒有 TP-Link 網頁。
+  - 新增的案例：印 UTC 的攝影機一次對好；只讀自己寫法的 InSight 寫到第二個才對；NTP 也確認時區；先寫攝影機自己的寫法；讀成相反時區後改用日常正負號；沒有一個生效（留下 `UTC-8`）；只會跑錯的攝影機寫回原本的時區；慢的攝影機超過 20 秒不再試；沒有 `LocalDateTime` 只寫一次；拒絕的寫法被跳過、全部拒絕回錯誤；網頁備援寫入、ONVIF 成功時不開網頁、非 `admin` 不試、網頁拒絕密碼；開通時的網頁備援；對時後用新時間簽章。
+
 ## 0.1.71
 
 - **修正：只能變焦的攝影機被回報成可以轉動，平台因此畫出按了沒反應的方向鍵。**

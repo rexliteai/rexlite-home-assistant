@@ -56,6 +56,102 @@ PAGE_SIZE = 100
 MAX_PAGES = 100
 DELETE_BATCH = 50
 
+# The zones the camera's own page offers (設定 → 系統 → 時間) with the offset it
+# lists beside each, in minutes east of UTC (InSight LPR345Z page, firmware
+# 1.0.1). The page writes a zone as one of these names plus that offset; the
+# first name of a line stands in for a hub zone the page does not list.
+PAGE_ZONES: dict[int, tuple[str, ...]] = {
+    -660: ("Pacific/Midway",),
+    -600: ("Pacific/Honolulu",),
+    -540: ("America/Anchorage",),
+    -480: ("America/Los_Angeles",),
+    -420: ("America/Phoenix", "America/Chihuahua", "America/Denver"),
+    -360: (
+        "America/Tegucigalpa",
+        "America/Chicago",
+        "America/Mexico_City",
+        "Canada/Saskatchewan",
+    ),
+    -300: ("America/Bogota", "America/New_York", "America/Indiana/Indianapolis"),
+    -240: (
+        "America/Caracas",
+        "America/Asuncion",
+        "America/Halifax",
+        "America/Cuiaba",
+        "America/La_Paz",
+        "America/Santiago",
+    ),
+    -210: ("Canada/Newfoundland",),
+    -180: (
+        "America/Sao_Paulo",
+        "America/Buenos_Aires",
+        "America/Cayenne",
+        "America/Godthab",
+        "America/Montevideo",
+    ),
+    -120: ("Atlantic/South_Georgia",),
+    -60: ("Atlantic/Azores", "Atlantic/Cape_Verde"),
+    0: ("Africa/Casablanca", "UTC", "Europe/London", "Atlantic/Reykjavik"),
+    60: (
+        "Europe/Amsterdam",
+        "Europe/Belgrade",
+        "Europe/Brussels",
+        "Europe/Sarajevo",
+        "Africa/Algiers",
+    ),
+    120: (
+        "Europe/Athens",
+        "Asia/Beirut",
+        "Africa/Cairo",
+        "Asia/Damascus",
+        "Africa/Harare",
+        "Europe/Vilnius",
+        "Asia/Jerusalem",
+        "Asia/Amman",
+        "Europe/Kaliningrad",
+    ),
+    180: (
+        "Asia/Baghdad",
+        "Europe/Minsk",
+        "Asia/Kuwait",
+        "Africa/Nairobi",
+        "Asia/Istanbul",
+        "Europe/Moscow",
+    ),
+    210: ("Asia/Tehran",),
+    240: ("Asia/Muscat", "Asia/Baku", "Asia/Tbilisi", "Asia/Yerevan"),
+    270: ("Asia/Kabul",),
+    300: ("Asia/Karachi", "Asia/Yekaterinburg", "Asia/Tashkent"),
+    330: ("Asia/Kolkata", "Asia/Colombo"),
+    345: ("Asia/Katmandu",),
+    360: ("Asia/Dhaka",),
+    390: ("Asia/Rangoon",),
+    420: ("Asia/Bangkok", "Asia/Novosibirsk", "Asia/Krasnoyarsk"),
+    480: (
+        "Asia/Hong_Kong",
+        "Asia/Kuala_Lumpur",
+        "Australia/Perth",
+        "Asia/Taipei",
+        "Asia/Ulaanbaatar",
+        "Asia/Irkutsk",
+    ),
+    540: ("Asia/Tokyo", "Asia/Seoul", "Asia/Yakutsk"),
+    570: ("Australia/Adelaide", "Australia/Darwin"),
+    600: (
+        "Australia/Brisbane",
+        "Australia/Canberra",
+        "Pacific/Guam",
+        "Australia/Hobart",
+        "Asia/Vladivostok",
+    ),
+    660: ("Pacific/Noumea", "Asia/Magadan"),
+    720: ("Pacific/Auckland", "Pacific/Fiji", "Asia/Kamchatka", "Pacific/Wake"),
+    780: ("Pacific/Tongatapu",),
+}
+_PAGE_OFFSETS = {
+    zone: minutes for minutes, zones in PAGE_ZONES.items() for zone in zones
+}
+
 _ERRORS: dict[int, tuple[str, str]] = {
     -40105: ("camera_not_supported", "攝影機不支援此設定，請更新攝影機韌體"),
     -40106: ("camera_not_supported", "攝影機不支援此設定，請更新攝影機韌體"),
@@ -99,6 +195,23 @@ def _row(item: Any, key: str) -> dict:
         inner = next(iter(item.values()))
         return inner if isinstance(inner, dict) else {}
     return item if isinstance(item, dict) else {}
+
+
+def page_zone(name: str | None, minutes: int) -> tuple[str, str]:
+    """``(zone_id, timezone)`` as the camera's page writes a zone.
+
+    ``Asia/Taipei`` → ``("Asia/Taipei", "UTC+08:00")``. A hub zone the page
+    does not list is written as the first zone it lists for ``minutes``, the
+    hub's offset east of UTC now.
+    """
+
+    zone_id = name if name in _PAGE_OFFSETS else (PAGE_ZONES.get(minutes) or ("",))[0]
+    if not zone_id:
+        raise CameraError("camera_not_supported", "攝影機沒有主機所在的時區")
+    listed = _PAGE_OFFSETS[zone_id]
+    hours, rest = divmod(abs(listed), 60)
+    # The page writes UTC itself as "UTC-00:00".
+    return zone_id, f"UTC{'+' if listed > 0 else '-'}{hours:02d}:{rest:02d}"
 
 
 def zone_of(name: str | None) -> ZoneInfo:
@@ -365,6 +478,29 @@ class VigiWeb:
             "firmware": _text(info.get("sw_version"))[:80] or None,
             "mac": _text(info.get("mac"))[:20] or None,
         }
+
+    # Clock --------------------------------------------------------------------
+
+    async def set_zone(self, name: str | None, minutes: int) -> None:
+        """Write the zone as the camera's own page does (系統 → 時間).
+
+        Over ONVIF the firmware has to make its own zone out of a POSIX TZ
+        string, and may keep the zone it had. The page writes the two values
+        the camera stores: the zone's name and its offset, both URL-encoded.
+        """
+
+        zone_id, text = page_zone(name, minutes)
+        await self.request(
+            "set",
+            {
+                "system": {
+                    "basic": {
+                        "timezone": quote(text, safe=""),
+                        "zone_id": quote(zone_id, safe=""),
+                    }
+                }
+            },
+        )
 
     # OpenAPI ------------------------------------------------------------------
 
