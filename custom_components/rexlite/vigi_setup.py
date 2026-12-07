@@ -26,11 +26,11 @@ import hashlib
 import json
 import re
 import secrets
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import quote, unquote
-from zoneinfo import ZoneInfo
 
+from .camera_clock import write_clock
 from .camera_probe import CAMERA_TLS, CameraError, OnvifClient, _timeout, camera_host
 
 USERNAME = "admin"
@@ -246,54 +246,32 @@ async def _language(session: Any, host: str) -> str:
     return wanted if isinstance(offered, list) and wanted in offered else "English"
 
 
-def posix_tz(name: str | None, now: datetime | None = None) -> str:
-    """ONVIF wants a POSIX TZ: ``Asia/Taipei`` → ``UTC-8`` (signs are inverted)."""
-
-    try:
-        zone = ZoneInfo(name or "Asia/Taipei")
-    except (ValueError, KeyError, OSError):
-        zone = ZoneInfo("Asia/Taipei")
-    offset = (now or datetime.now(UTC)).astimezone(zone).utcoffset()
-    minutes = int(offset.total_seconds() // 60) if offset else 0
-    sign = "-" if minutes >= 0 else "+"
-    hours, rest = divmod(abs(minutes), 60)
-    return f"UTC{sign}{hours}" + (f":{rest:02d}" if rest else "")
-
-
 async def set_clock(
-    session: Any, host: str, port: int, password: str, time_zone: str | None
-) -> bool:
+    session: Any,
+    host: str,
+    port: int,
+    password: str,
+    time_zone: str | None,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> dict | None:
     """The hub's time and time zone, over ONVIF, right after activation.
 
     This is what the camera page's country / time zone fields set; the camera
-    may take a few seconds to bring ONVIF up with the new password.
+    may take a few seconds to bring ONVIF up with the new password. The zone
+    is written until the camera's own local time is in it: ``write_clock``,
+    whose report this returns. None: the clock could not be set.
     """
 
-    now = datetime.now(UTC)
-    body = (
-        "<tds:SetSystemDateAndTime><tds:DateTimeType>Manual</tds:DateTimeType>"
-        "<tds:DaylightSavings>false</tds:DaylightSavings>"
-        f"<tds:TimeZone><tt:TZ>{posix_tz(time_zone, now)}</tt:TZ></tds:TimeZone>"
-        "<tds:UTCDateTime>"
-        f"<tt:Date><tt:Year>{now.year}</tt:Year><tt:Month>{now.month}</tt:Month>"
-        f"<tt:Day>{now.day}</tt:Day></tt:Date>"
-        f"<tt:Time><tt:Hour>{now.hour}</tt:Hour><tt:Minute>{now.minute}</tt:Minute>"
-        f"<tt:Second>{now.second}</tt:Second></tt:Time>"
-        "</tds:UTCDateTime></tds:SetSystemDateAndTime>"
-    )
     for attempt in range(3):
         if attempt:
-            await asyncio.sleep(2)
+            await sleep(2)
         client = OnvifClient(session, host, port, USERNAME, password, seconds=5)
         with contextlib.suppress(CameraError):
             await client.sync_clock()
-            await client.call(
-                client.device_url,
-                "http://www.onvif.org/ver10/device/wsdl/SetSystemDateAndTime",
-                body,
+            return await write_clock(
+                client, ntp=False, time_zone=time_zone, sleep=sleep
             )
-            return True
-    return False
+    return None
 
 
 async def _activate_openapi(session: Any, host: str, password: str, key: str) -> int:
@@ -406,6 +384,9 @@ async def vigi_activate(
         "host": host,
         "username": USERNAME,
         "activated": True,
-        "clock": clock,
+        "clock": clock is not None,
+        # Whether the camera's own local time is in the hub's zone: false when
+        # no spelling of the zone took, null when that could not be checked.
+        "zone": clock["applied"] if clock else None,
         "method": method,
     }

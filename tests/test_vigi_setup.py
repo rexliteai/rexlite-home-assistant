@@ -6,10 +6,11 @@ import base64
 import hashlib
 import importlib.util
 import json
+import re
 import sys
 import types
 import unittest
-from datetime import UTC, datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -116,6 +117,11 @@ class Camera:
         self.received: dict = {}
         self.clock: str = ""
         self.drops = 0
+        # Minutes its local time is east of UTC; None: it reports no local time.
+        self.zone: int | None = None
+        # The only TZ prefix it understands; "": any.
+        self.reads_only = ""
+        self.zones: list[str] = []
 
     def request_(self, method, url, **kwargs):
         parts = urlsplit(url)
@@ -138,12 +144,23 @@ class Camera:
         body = kwargs["data"].decode()
         if "GetSystemDateAndTime" in body:
             return Response(
-                200, SOAP.format("<GetSystemDateAndTimeResponse/>").encode()
+                200,
+                SOAP.format(
+                    f"<GetSystemDateAndTimeResponse>{self.date_and_time()}"
+                    "</GetSystemDateAndTimeResponse>"
+                ).encode(),
             )
         if "SetSystemDateAndTime" in body:
             if not self.password or "UsernameToken" not in body:
                 return Response(401, b"")
             self.clock = body
+            spelling = body.split("<tt:TZ>")[1].split("</tt:TZ>")[0]
+            self.zones.append(spelling)
+            offset = re.search(r"([+-])(\d{1,2})", spelling)
+            if self.zone is not None and spelling.startswith(self.reads_only):
+                # POSIX: "-8" is eight hours east of UTC.
+                east = 1 if offset.group(1) == "-" else -1
+                self.zone = east * int(offset.group(2)) * 60
             return Response(
                 200, SOAP.format("<SetSystemDateAndTimeResponse/>").encode()
             )
@@ -165,6 +182,27 @@ class Camera:
             self.initialized, self.method = True, "openapi"
             return {"method": "setPassword", "error_code": 0}
         return {"method": body["method"], "error_code": -10003}
+
+    def date_and_time(self) -> str:
+        """Empty, as the first scripted camera; with ``zone`` a full reading."""
+
+        if self.zone is None:
+            return ""
+        utc = datetime(2026, 1, 15, 2, 0, 0)
+
+        def moment(tag: str, at: datetime) -> str:
+            return (
+                f"<{tag}><Time><Hour>{at.hour}</Hour><Minute>{at.minute}</Minute>"
+                f"<Second>{at.second}</Second></Time><Date><Year>{at.year}</Year>"
+                f"<Month>{at.month}</Month><Day>{at.day}</Day></Date></{tag}>"
+            )
+
+        return (
+            "<SystemDateAndTime><DateTimeType>Manual</DateTimeType>"
+            f"<TimeZone><TZ>GMT+0GMT</TZ></TimeZone>{moment('UTCDateTime', utc)}"
+            f"{moment('LocalDateTime', utc + timedelta(minutes=self.zone))}"
+            "</SystemDateAndTime>"
+        )
 
     def web(self, body: dict) -> dict:
         if "user_management" in body:
@@ -217,6 +255,8 @@ class VigiSetupTests(unittest.IsolatedAsyncioTestCase):
                 "username": "admin",
                 "activated": True,
                 "clock": True,
+                # This camera reports no local time: nothing to check.
+                "zone": None,
                 "method": "web",
             },
         )
@@ -231,6 +271,24 @@ class VigiSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(PASSWORD, json.dumps(camera.received))
         self.assertIn("<tt:TZ>UTC-8</tt:TZ>", camera.clock)
         self.assertNotIn(PASSWORD, json.dumps(result))
+
+    async def test_clock_writes_the_zone_until_the_local_time_follows(self):
+        # An InSight that reads only its own spelling and otherwise keeps UTC.
+        camera = Camera(initialized=True)
+        camera.password = PASSWORD
+        camera.zone, camera.reads_only = 0, "GMT"
+        waits: list[float] = []
+
+        async def sleep(seconds: float) -> None:
+            waits.append(seconds)
+
+        done = await m.set_clock(camera, HOST, 80, PASSWORD, "Asia/Taipei", sleep)
+        self.assertEqual(done["applied"], True)
+        self.assertEqual(camera.zones, ["UTC-8", "GMT-8GMT"])
+        self.assertEqual(camera.zone, 480)
+        self.assertIn("<tds:DateTimeType>Manual</tds:DateTimeType>", camera.clock)
+        # One wait: the camera was given a second to show the first spelling.
+        self.assertEqual(waits, [1.0])
 
     async def test_c340s_page_activation_with_md5_copy(self):
         # VIGI C340S (fw 2026): the C540V request gets -50934, the page's own
@@ -318,13 +376,6 @@ class VigiSetupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(caught.exception.code, "camera_weak_password")
         self.assertFalse(camera.initialized)
         self.assertEqual(m.password_error(PASSWORD), "")
-
-    def test_posix_time_zone(self):
-        now = datetime(2026, 1, 15, tzinfo=UTC)
-        self.assertEqual(m.posix_tz("Asia/Taipei", now), "UTC-8")
-        self.assertEqual(m.posix_tz("Asia/Kolkata", now), "UTC-5:30")
-        self.assertEqual(m.posix_tz("America/New_York", now), "UTC+5")
-        self.assertEqual(m.posix_tz("Nowhere/City", now), "UTC-8")
 
 
 class CameraTlsTests(unittest.TestCase):
