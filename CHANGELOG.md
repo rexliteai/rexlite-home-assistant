@@ -29,6 +29,7 @@
 - 對時後的 ONVIF 請求改用攝影機的新時間簽 WS-Security：時鐘差很多的攝影機，對時後第一個請求帶的還是舊時間，可能被拒絕。讀時鐘被拒絕時改用不帶驗證的請求再讀一次（`GetSystemDateAndTime` 本來就不需要驗證）。
 - `posix_tz` 從 `vigi_setup.py` 搬到新的 `camera_clock.py`，讀寫時鐘都在這個檔案。
 - 尚未驗證：實機沒有測過寫入。辦公室的 InSight LPR345Z 只做了讀取：它回報 `GMT-8GMT` 與 `LocalDateTime`，所以讀回確認在 InSight 上可行；S385 接受哪一種寫法、需不需要走網頁，要等南港主機更新後按一次「對時」，由回傳的 `zone.tried` 看得出來。
+- 已知限制：讀回確認靠攝影機回報的 `LocalDateTime`。回報不實的攝影機（本地時間永遠等於 UTC 時鐘，畫面卻是對的）會被當成時區沒套用：`zone.applied` 為 `false`、平台顯示時區與主機不同。目前沒有遇過這種機型。
 - 主機的時區本身不對（Home Assistant 設成 UTC）時，攝影機會被對到那個時區，`zoneOffsetMinutes` 與 `hubOffsetMinutes` 相同；先在運營平台「主機資訊 › 時區」改主機的時區，再對時。
 - 測試：
   - 測試替身的攝影機會回 `LocalDateTime`，可以設定它讀得懂哪些寫法、怎麼回報自己的時區、晚一拍才換時區、拒絕寫法、以及有沒有 TP-Link 網頁。
