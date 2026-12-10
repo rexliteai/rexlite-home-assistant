@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.73
+
+- **新增：系統備份含攝影機設定（不含錄影），換機還原後攝影機不用重新加入。**
+  - Frigate 在自己的容器裡，設定檔不在 Home Assistant 的備份內：以前還原到新主機後，攝影機要一台一台重新加入。
+  - Home Assistant 寫備份前（`async_pre_backup`），主機把 Frigate 設定檔的攝影機部分存進私有儲存 `.storage/rexlite.camera_backup`：每台攝影機的設定（`cameras`，Frigate 的範例攝影機除外）、它們的 go2rtc 串流（`go2rtc.streams`，含攝影機帳密）與攝影機群組（`camera_groups`）。備份寫完（`async_post_backup`）就刪掉這份複本，只留在備份檔裡。
+  - 錄影、快照和 Frigate 的事件資料庫都不備份。
+  - 讀的是設定檔原文（`/api/config/raw`）：`/api/config` 會遮住攝影機密碼，還原的攝影機需要它們。
+  - Frigate 連不上或沒有攝影機時，備份照常完成、不含攝影機設定。這兩個掛勾都不會讓備份失敗。曾經找到過 Frigate 的主機（記錄跟著備份走）這時回報 `ok: false`；從沒有 Frigate 的主機回報 `ok: true`、0 台，不算漏備份。
+- 還原後：Home Assistant 啟動完成時有這份複本，就是剛還原的備份帶回來的。主機等 Frigate 起來，以一個 `restore` 攝影機作業（名稱「N 台攝影機」）寫回：
+  - 備份裡的攝影機取代 Frigate 現有的；其他設定（偵測器、MQTT、go2rtc 的其他設定、`version`）保留這台主機自己的。
+  - 先為備份裡的串流建立 go2rtc 即時串流，再用 `POST /api/config/save?save_option=saveonly` 一次寫入整份設定。Frigate 先檢查，拒絕時原設定檔不動，剛建立的串流也收回。
+  - 備份裡沒有的攝影機（同一台主機還原較早的備份）先即時關掉錄影與擷取，和移除攝影機一樣，再從設定拿掉。
+  - Frigate 只重新啟動一次；與備份相同時什麼都不動、不重啟。Frigate 的範例攝影機隨寫回一起拿掉，單獨存在時不算變更。
+  - 錄影保存天數依這台 Frigate 的寫法：0.16 起是 `record.continuous`／`record.motion`，之前是 `record.retain`（照 Frigate 自己的遷移規則換算）；`live.stream_name` 換成 `live.streams`。
+  - Frigate 不接受備份裡的攝影機原樣時（另一個版本不認得某些鍵），改以主機加入攝影機時自己寫的鍵寫入（串流、名稱、錄影、偵測、保存天數、偵測物件、ONVIF、即時串流名稱），不含攝影機群組，回傳 `trimmed: true`。仍被拒絕時作業失敗：「Frigate 未接受備份裡的攝影機設定，原設定已保留」。
+  - 一鍵開通過的車牌攝影機（停車管理系統）：把攝影機的 Alarm Server 指向這台主機（新主機的 IP 可能不同），已經指向的不動。結果在 `alarms`（`kept`／`updated`／`added`／`failed`）。
+  - Frigate 還沒起來（新主機還在安裝）時每分鐘再看一次；Frigate 在但寫回失敗時 2 分鐘後再試，共 3 次。寫回途中 Home Assistant 重新啟動，啟動後再做一次。
+  - 寫回之前又做了備份：那份備份帶的是還沒寫回的攝影機設定，不是 Frigate 現有的。
+- 新的 WebSocket 指令 `rexlite/backup/extras`（管理員）：`{version: 1, cameras: {lastExport, restore}}`。`lastExport` 是上一次備份存了幾台攝影機、有沒有成功；`restore` 是寫回的狀態（`waiting`／`running`／`done`／`failed`）、次數、結果與錯誤。運營平台「系統備援回復」的備份內容用它顯示「攝影機設定」。
+- 舊主機做備份時要已是這一版：舊版做的備份沒有攝影機設定。還原會連 `custom_components/rexlite` 一起換成備份裡的版本。
+- 尚未驗證：沒有在實機上做過備份與換機還原。
+- 測試：
+  - `test_camera_backup.py`：備份只留攝影機、串流與群組（不含範例攝影機、保留帳密）；新主機寫回並拿掉範例攝影機、其他設定不動、只重啟一次；相同設定不動作；備份沒有的攝影機先關閉再移除；保存天數依 Frigate 版本換寫法；被拒絕時改寫主機自己的鍵；兩次被拒絕時設定與串流都不動；車牌攝影機指向新主機；Frigate 起來前等待；3 次失敗後放棄；尚未寫回的設定進下一份備份；中斷後重做；較新的格式不寫入；Frigate 停機時記為漏備份（重新啟動後仍記得），從沒有 Frigate 的主機不算。
+  - `test_backup_agent.py`：備份掛勾呼叫攝影機複本，出錯也不讓備份失敗。
+  - `camera_backup_runtime_check.py`：在 Home Assistant 2026.9.1 上用真的儲存檔（私有權限）、WebSocket 指令與啟動事件，從一台主機備份、在另一台寫回。
+
 ## 0.1.72
 
 - **修正：攝影機畫面左上角的時間和運營平台顯示的「攝影機時間」差 8 小時。**

@@ -9,6 +9,7 @@ the automatic-backup settings.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Callable, Coroutine
 from typing import Any
 
@@ -37,6 +38,8 @@ from .const import (
     MAXIS_CLOUD_BACKUP_UNIQUE_ID,
     MAXIS_CLOUD_BACKUP_URL,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_get_backup_agents(
@@ -172,11 +175,22 @@ class MaxisCloudBackupAgent(BackupAgent):
 
 
 async def async_pre_backup(hass: HomeAssistant) -> None:
-    """Mark the 跳電紀錄 run: restoring this backup must not read as a power cut."""
+    """Get the hub's own records ready for the backup HA is about to write.
+
+    The 跳電紀錄 run is marked: restoring this backup must not read as a power
+    cut. Frigate's 攝影機設定 live outside HA, so a copy goes into the backup
+    (camera_backup.py). A failure here would fail the backup: neither raises.
+    """
     from .power_events import DATA_KEY
 
     if monitor := hass.data.get(DATA_KEY):
         await monitor.backing_up(True)
+    try:
+        from .camera_backup import async_export_cameras
+
+        await async_export_cameras(hass)
+    except Exception:  # noqa: BLE001 - the backup goes on without cameras
+        _LOGGER.warning("Camera settings were not added to the backup", exc_info=True)
 
 
 async def async_post_backup(hass: HomeAssistant) -> None:
@@ -185,3 +199,9 @@ async def async_post_backup(hass: HomeAssistant) -> None:
 
     if monitor := hass.data.get(DATA_KEY):
         await monitor.backing_up(False)
+    try:
+        from .camera_backup import async_discard_camera_export
+
+        await async_discard_camera_export(hass)
+    except Exception:  # noqa: BLE001 - the backup is already written
+        _LOGGER.warning("Camera backup copy could not be removed", exc_info=True)

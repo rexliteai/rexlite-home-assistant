@@ -203,6 +203,31 @@ class BackupAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agents[0].name, "MAX'Is 雲端")
         self.assertEqual(await agent_module.async_get_backup_agents(_Hass([])), [])
 
+    async def test_backups_copy_camera_settings_and_never_fail_for_them(self) -> None:
+        calls: list[str] = []
+
+        class Keeper:
+            async def export(self) -> None:
+                calls.append("export")
+
+            async def discard(self) -> None:
+                calls.append("discard")
+
+        class Broken:
+            async def export(self) -> None:
+                raise RuntimeError("frigate")
+
+            discard = export
+
+        self.hass.data["rexlite_camera_backup"] = Keeper()
+        await agent_module.async_pre_backup(self.hass)
+        await agent_module.async_post_backup(self.hass)
+        self.assertEqual(calls, ["export", "discard"])
+
+        self.hass.data["rexlite_camera_backup"] = Broken()
+        await agent_module.async_pre_backup(self.hass)
+        await agent_module.async_post_backup(self.hass)
+
     def test_listeners_come_and_go(self) -> None:
         heard: list[str] = []
         remove = agent_module.async_register_backup_agents_listener(
