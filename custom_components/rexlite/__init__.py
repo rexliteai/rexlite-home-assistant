@@ -101,6 +101,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             lambda: async_register_plate_webhook(hass, frigate),
         )
 
+        def camera_backup() -> None:
+            from .camera_backup import register_camera_backup
+
+            register_camera_backup(hass, frigate)
+
+        await _async_optional("camera settings in backups", camera_backup)
+
     def hacs_bind() -> None:
         from .hacs_bind import register_hacs_bind
 

@@ -103,6 +103,7 @@ import ast
 import asyncio
 import base64
 import contextlib
+import copy
 import json
 import logging
 import math
@@ -276,12 +277,16 @@ async def _send(
     url: Any,
     *,
     json_body: Any = None,
+    text_body: str | None = None,
     seconds: float = 10,
     binary: bool = False,
     service: str = "Frigate",
     headers: dict[str, str] | None = None,
 ) -> tuple[int, Any]:
     kwargs: dict[str, Any] = {"timeout": _timeout(seconds)}
+    if text_body is not None:
+        headers = {**(headers or {}), "Content-Type": "text/plain"}
+        kwargs["data"] = text_body.encode()
     if headers:
         kwargs["headers"] = headers
     if json_body is not None:
@@ -397,6 +402,23 @@ class FrigateApi:
             _url(self.base_url, "/api/config/set"),
             json_body=body,
             seconds=60,
+        )
+        _config_result(status, payload)
+
+    async def config_save(self, text: str) -> None:
+        """Replace Frigate's configuration file with ``text``.
+
+        Frigate checks the whole file first and keeps the old one when it is
+        rejected. ``saveonly``: the caller restarts Frigate (``restart``) the way
+        every other change here does.
+        """
+
+        status, payload = await _send(
+            self.session,
+            "POST",
+            _url(self.base_url, "/api/config/save", {"save_option": "saveonly"}),
+            text_body=text,
+            seconds=120,
         )
         _config_result(status, payload)
 
@@ -648,9 +670,16 @@ async def _port_open(host: str, port: int, seconds: float = 3) -> bool:
 
 
 def is_placeholder(name: str, camera: dict) -> bool:
-    inputs = (camera.get("ffmpeg") or {}).get("inputs") or []
-    paths = {str(i.get("path")) for i in inputs if isinstance(i, dict)}
-    return name == PLACEHOLDER_CAMERA and paths == {PLACEHOLDER_PATH}
+    if name != PLACEHOLDER_CAMERA:
+        return False
+    ffmpeg = camera.get("ffmpeg")
+    inputs = ffmpeg.get("inputs") if isinstance(ffmpeg, dict) else None
+    paths = {
+        str(i.get("path"))
+        for i in (inputs if isinstance(inputs, list) else [])
+        if isinstance(i, dict)
+    }
+    return paths == {PLACEHOLDER_PATH}
 
 
 def camera_key(label: str, host: str, taken: Iterable[str]) -> str:
@@ -2113,16 +2142,17 @@ class FrigateBridge:
         await self._wait_back(api)
         return True
 
-    async def _drain(self, job: dict, api: FrigateApi, key: str) -> None:
-        """Stop a camera live so Frigate drops its cached recording segments."""
+    async def _drain(self, job: dict, api: FrigateApi, *keys: str) -> None:
+        """Stop cameras live so Frigate drops their cached recording segments."""
 
         job.update(stage="configure", message="停止攝影機錄影")
-        for field, value in (("record", {"enabled": False}), ("enabled", False)):
-            with contextlib.suppress(FrigateError):
-                await api.config_set(
-                    {"cameras": {key: {field: value}}},
-                    f"config/cameras/{key}/{field}",
-                )
+        for key in keys:
+            for field, value in (("record", {"enabled": False}), ("enabled", False)):
+                with contextlib.suppress(FrigateError):
+                    await api.config_set(
+                        {"cameras": {key: {field: value}}},
+                        f"config/cameras/{key}/{field}",
+                    )
         # Frigate's recording maintainer runs every 5 s.
         await self.sleep(self.drain_seconds)
 
@@ -2168,6 +2198,200 @@ class FrigateBridge:
         await self._save()
         await self.plates.forget_camera(camera)
         return {"camera": camera, "removed": True, "restarted": restarted}
+
+    # 攝影機設定 in backups (camera_backup.py) -------------------------------
+
+    async def camera_backup(self) -> dict | None:
+        """This hub's 攝影機設定 for a backup; None when Frigate has no camera.
+
+        Read from Frigate's file as written (``/api/config/raw``): ``/api/config``
+        hides camera passwords, and a restored camera needs them.
+        """
+
+        api = await self.api()
+        sections = camera_backup_sections(_yaml(await api.raw_config()))
+        if not sections["cameras"]:
+            return None
+        return {"version": CAMERA_BACKUP_VERSION, "frigate": self.version, **sections}
+
+    async def start_restore(self, saved: dict, operation_id: str) -> dict:
+        """Write a backup's 攝影機設定 back, as one ``restore`` job."""
+
+        await self.load()
+        count = len(_section(saved.get("cameras")))
+        return self._start(
+            "restore",
+            operation_id,
+            {"label": f"{count} 台攝影機"},
+            lambda job: self._restore(job, saved),
+        )
+
+    async def _restore(self, job: dict, saved: dict) -> dict:
+        """The backup's cameras replace Frigate's own; Frigate restarts once.
+
+        Frigate checks a new file before it writes it, and keeps its own when
+        it refuses one, so a refused backup changes nothing. A camera the
+        backup does not have is switched off live first, like a removal
+        (``_drain``): the file is written with it switched off, then without
+        it. When Frigate refuses the backup's cameras as they were saved (a
+        Frigate of another version), they go in with what the hub itself
+        writes for a camera (``trim_camera``).
+        """
+
+        api = await self.api()
+        job.update(stage="prepare", message="讀取 Frigate 設定")
+        live = _yaml(await api.raw_config())
+        if not live:
+            raise FrigateError("frigate_failed", "無法讀取 Frigate 設定")
+        continuous = _continuous(await api.config(fresh=True))
+        target = restored_config(live, saved, continuous=continuous)
+        changes = restore_changes(live, target)
+        result: dict[str, Any] = {
+            "cameras": len(target["cameras"]),
+            "added": len(changes["added"]),
+            "removed": len(changes["removed"]),
+            "changed": len(changes["changed"]),
+            "restarted": False,
+            "trimmed": False,
+        }
+        if not changes["same"]:
+            plan = {"live": live, "saved": saved, "continuous": continuous}
+            await self._write_restore(job, api, plan, target, changes, result)
+        try:
+            result["alarms"] = await self._point_alarms(job, list(target["cameras"]))
+        except Exception:  # noqa: BLE001 - the cameras are back either way
+            _LOGGER.warning("Plate cameras could not be pointed here", exc_info=True)
+            result["alarms"] = None
+        return result
+
+    async def _write_restore(
+        self,
+        job: dict,
+        api: FrigateApi,
+        plan: dict,
+        target: dict,
+        changes: dict,
+        result: dict,
+    ) -> None:
+        live = plan["live"]
+        cameras = _section(live.get("cameras"))
+        live_streams = _section(_section(live.get("go2rtc")).get("streams"))
+        streams = _section(_section(target.get("go2rtc")).get("streams"))
+        draining = [name for name in changes["removed"] if name in cameras]
+
+        added: list[str] = []
+        try:
+            running = await self.go2rtc.streams()
+        except FrigateError:
+            running = None  # Frigate reads the cameras directly instead.
+        if running is not None:
+            # Live restreams, so Frigate can size a detect stream as it checks
+            # the file; go2rtc reads its own streams only when it restarts.
+            job.update(stage="streams", message="建立攝影機串流")
+            for name, source in streams.items():
+                first = _first_source(source)
+                if first and (name not in running or live_streams.get(name) != source):
+                    with contextlib.suppress(FrigateError):
+                        await self.go2rtc.add(name, first)
+                        added.append(name)
+
+        job.update(stage="configure", message="寫入攝影機設定")
+        try:
+            target = await self._check_restore(api, plan, target, draining, result)
+        except BaseException:
+            # Frigate kept its file: so does go2rtc.
+            for name in added:
+                previous = _first_source(live_streams.get(name))
+                if previous:
+                    with contextlib.suppress(FrigateError):
+                        await self.go2rtc.add(name, previous)
+                else:
+                    await self.go2rtc.remove(name)
+            raise
+        if draining:
+            await self._drain(job, api, *draining)
+            job.update(stage="configure", message="寫入攝影機設定")
+            await api.config_save(_dump_yaml(target))
+
+        job.update(stage="restart", message="重新啟動 Frigate（約 1 分鐘）")
+        await api.restart()
+        await self._wait_back(api)
+        result["restarted"] = True
+        for name in live_streams:
+            if name not in streams:
+                await self.go2rtc.remove(name)
+        for name in changes["removed"]:
+            self.data["managed"].pop(name, None)
+        await self._save()
+
+    async def _check_restore(
+        self,
+        api: FrigateApi,
+        plan: dict,
+        target: dict,
+        draining: list[str],
+        result: dict,
+    ) -> dict:
+        """Write ``target`` with the cameras about to go still in it, off.
+
+        Frigate checks the file first. When it refuses the backup's cameras as
+        they were saved, they go in with what the hub itself writes for a
+        camera. Returns the configuration Frigate took.
+        """
+
+        live = plan["live"]
+        try:
+            await api.config_save(_dump_yaml(staged_config(target, live, draining)))
+            return target
+        except FrigateError as err:
+            if err.code != "frigate_config_rejected":
+                raise
+        target = restored_config(
+            live, plan["saved"], continuous=plan["continuous"], trim=True
+        )
+        try:
+            await api.config_save(_dump_yaml(staged_config(target, live, draining)))
+        except FrigateError as err:
+            if err.code != "frigate_config_rejected":
+                raise
+            raise FrigateError(
+                "frigate_config_rejected",
+                "Frigate 未接受備份裡的攝影機設定，原設定已保留",
+            ) from err
+        result["trimmed"] = True
+        return target
+
+    async def _point_alarms(self, job: dict, cameras: list[str]) -> dict | None:
+        """License plate cameras report to this hub, whose address may be new.
+
+        Only cameras set up in one tap (``vigi_setup``), the same way; a camera
+        that already reports here is left as it is.
+        """
+
+        settings = await self.plates.cameras()
+        names = [name for name in cameras if (settings.get(name) or {}).get("setupAt")]
+        if not names:
+            return None
+        job.update(stage="alarm", message="更新車牌攝影機的警報伺服器")
+        counts = {"kept": 0, "updated": 0, "added": 0, "failed": 0}
+        for name in names:
+            try:
+                async with self.web_locks.setdefault(name, asyncio.Lock()):
+                    access, web = await self._web(name)
+                    target = await self._alarm_server(name, access["host"])
+                    if not target["host"]:
+                        raise CameraError(
+                            "camera_alarm_server_failed",
+                            "找不到主機與攝影機同網段的位址",
+                        )
+                    outcome = await web.point_alarm_server(
+                        target["host"], target["port"], target["path"]
+                    )
+            except (CameraError, FrigateError):
+                counts["failed"] += 1
+            else:
+                counts[outcome] = counts.get(outcome, 0) + 1
+        return counts
 
     async def _configure(self, job: dict, camera: str, changes: dict) -> dict:
         api = await self.api()
@@ -3291,6 +3515,211 @@ def settings_patch(camera: dict, changes: dict) -> dict:
     if "objects" in changes:
         sections["objects"] = {"track": changes["objects"]}
     return sections
+
+
+# 攝影機設定 in backups (camera_backup.py) -----------------------------------
+
+CAMERA_BACKUP_VERSION = 1
+# What the hub itself writes for a camera (camera_config, settings_patch): all
+# a restored camera keeps when Frigate refuses it as it was saved.
+_CORE_CAMERA_KEYS: dict[str, tuple[str, ...] | None] = {
+    "enabled": None,
+    "friendly_name": None,
+    "ffmpeg": ("inputs", "hwaccel_args"),
+    "detect": ("enabled", "fps", "width", "height"),
+    "record": ("enabled", "continuous", "motion", "retain", "alerts", "detections"),
+    "live": ("streams",),
+    "onvif": ("host", "port", "user", "password"),
+    "objects": ("track",),
+}
+_CORE_INPUT_KEYS = ("path", "roles", "input_args")
+
+
+def _section(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _plain(value: Any) -> Any:
+    """JSON types only (HA's storage), keys as text."""
+
+    return json.loads(json.dumps(value, default=str))
+
+
+def camera_backup_sections(raw: dict) -> dict:
+    """The camera part of Frigate's configuration file, as a backup keeps it.
+
+    Its cameras (not Frigate's sample camera), their go2rtc restreams and
+    Frigate's camera groups; recordings are never part of a backup.
+    """
+
+    cameras = {
+        str(name): camera
+        for name, camera in _section(raw.get("cameras")).items()
+        if isinstance(camera, dict) and not is_placeholder(str(name), camera)
+    }
+    return _plain(
+        {
+            "cameras": cameras,
+            "streams": _section(_section(raw.get("go2rtc")).get("streams")),
+            "groups": _section(raw.get("camera_groups")),
+        }
+    )
+
+
+def _continuous(resolved: dict) -> bool:
+    """Whether this Frigate keeps recordings as ``continuous`` and ``motion``.
+
+    Frigate 0.16 replaced ``record.retain`` (see ``settings_patch``); its
+    resolved configuration names the keys the running version takes.
+    """
+
+    record = _section(resolved.get("record"))
+    return not ("retain" in record and "continuous" not in record)
+
+
+def adapt_camera(camera: dict, *, continuous: bool) -> dict:
+    """A backup's camera in the words of the Frigate it goes back into.
+
+    Frigate refuses keys it does not know. Recording retention follows
+    Frigate's own migration (``frigate/util/config.py``): ``retain`` kept
+    everything (``mode: all``) or motion only; ``live.stream_name`` became
+    ``live.streams``.
+    """
+
+    camera = copy.deepcopy(camera)
+    record = camera.get("record")
+    if isinstance(record, dict):
+        if continuous and "retain" in record:
+            retain = _section(record.pop("retain"))
+            if days := retain.get("days"):
+                key = "continuous" if retain.get("mode", "all") == "all" else "motion"
+                record.setdefault(key, {"days": days})
+        elif not continuous and ("continuous" in record or "motion" in record):
+            kept = _section(record.pop("continuous", None)).get("days")
+            motion = _section(record.pop("motion", None)).get("days")
+            if kept:
+                record["retain"] = {"days": kept, "mode": "all"}
+            elif motion:
+                record["retain"] = {"days": motion, "mode": "motion"}
+    live = camera.get("live")
+    if isinstance(live, dict) and "stream_name" in live:
+        name = live.pop("stream_name")
+        live.setdefault("streams", {name: name})
+    return camera
+
+
+def trim_camera(camera: dict) -> dict:
+    """Only what the hub itself writes for a camera (``_CORE_CAMERA_KEYS``)."""
+
+    trimmed: dict[str, Any] = {}
+    for key, fields in _CORE_CAMERA_KEYS.items():
+        if key not in camera:
+            continue
+        value = camera[key]
+        if fields is None or not isinstance(value, dict):
+            trimmed[key] = copy.deepcopy(value)
+            continue
+        section = {f: copy.deepcopy(value[f]) for f in fields if f in value}
+        if key == "ffmpeg" and isinstance(section.get("inputs"), list):
+            section["inputs"] = [
+                {k: item[k] for k in _CORE_INPUT_KEYS if k in item}
+                for item in section["inputs"]
+                if isinstance(item, dict)
+            ]
+        if section:
+            trimmed[key] = section
+    return trimmed
+
+
+def restored_config(
+    live: dict, saved: dict, *, continuous: bool, trim: bool = False
+) -> dict:
+    """Frigate's configuration file with a backup's cameras instead of its own.
+
+    The rest (detectors, MQTT, go2rtc's other settings, ``version``) stays as
+    this hub's Frigate has it. ``trim`` keeps only what the hub itself writes
+    for a camera, and no camera groups.
+    """
+
+    config = copy.deepcopy(live)
+    config["cameras"] = {}
+    for name, camera in _section(saved.get("cameras")).items():
+        if isinstance(camera, dict):
+            block = adapt_camera(camera, continuous=continuous)
+            config["cameras"][name] = trim_camera(block) if trim else block
+    go2rtc = dict(_section(config.get("go2rtc")))
+    go2rtc.pop("streams", None)
+    if streams := _section(saved.get("streams")):
+        go2rtc["streams"] = copy.deepcopy(streams)
+    if go2rtc:
+        config["go2rtc"] = go2rtc
+    else:
+        config.pop("go2rtc", None)
+    config.pop("camera_groups", None)
+    if not trim and (groups := _section(saved.get("groups"))):
+        config["camera_groups"] = copy.deepcopy(groups)
+    return config
+
+
+def restore_changes(live: dict, target: dict) -> dict:
+    """The cameras a restore adds, removes and changes; ``same`` when nothing.
+
+    Frigate's sample camera is no camera of the site: it goes along with a
+    restore that writes anything, and alone it is no change.
+    """
+
+    def part(config: dict) -> tuple[dict, dict, Any]:
+        plain = _plain(config)
+        return (
+            _section(plain.get("cameras")),
+            _section(_section(plain.get("go2rtc")).get("streams")),
+            plain.get("camera_groups"),
+        )
+
+    before, after = part(live), part(target)
+    changes: dict[str, Any] = {
+        "added": [name for name in after[0] if name not in before[0]],
+        "removed": [
+            name
+            for name, camera in before[0].items()
+            if name not in after[0] and not is_placeholder(name, _section(camera))
+        ],
+        "changed": [
+            name
+            for name in after[0]
+            if name in before[0] and before[0][name] != after[0][name]
+        ],
+    }
+    changes["same"] = not any(changes.values()) and before[1:] == after[1:]
+    return changes
+
+
+def staged_config(target: dict, live: dict, draining: Iterable[str]) -> dict:
+    """``target`` with the cameras about to go still in it, switched off."""
+
+    config = copy.deepcopy(target)
+    cameras = config.setdefault("cameras", {})
+    for name in draining:
+        camera = copy.deepcopy(_section(_section(live.get("cameras")).get(name)))
+        camera["enabled"] = False
+        camera["record"] = {**_section(camera.get("record")), "enabled": False}
+        cameras[name] = camera
+    return config
+
+
+def _first_source(source: Any) -> str | None:
+    """A go2rtc stream's first source (the configuration may list several)."""
+
+    first = source[0] if isinstance(source, list) and source else source
+    return first if isinstance(first, str) and first else None
+
+
+def _dump_yaml(config: dict) -> str:
+    import yaml
+
+    return yaml.safe_dump(
+        config, sort_keys=False, allow_unicode=True, default_flow_style=False
+    )
 
 
 def backchannel(stream: Any) -> bool | None:
