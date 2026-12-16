@@ -1413,7 +1413,12 @@ class KNXProjectMappingTests(unittest.TestCase):
                         ("上下", (1, 8), "MoveUpDown", False),
                         ("停止/微調", (1, 7), "StopStepUpDown", False),
                         ("位置", (5, 1), "", False),
-                        ("位置狀態", (5, 1), "CurrentAbsolutePositionBlindsPercentage", True),
+                        (
+                            "位置狀態",
+                            (5, 1),
+                            "CurrentAbsolutePositionBlindsPercentage",
+                            True,
+                        ),
                     ],
                 ),
             ]
