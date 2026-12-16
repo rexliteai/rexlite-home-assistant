@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.74
+
+- **新增：KNX 彩色燈（RGB）。** REXLiTE ETS App 0.47.5 的 `RgbLight`（KNX Contract 3.3.1）：Function 成員 `顏色`／`顏色狀態`（DPT 232.600）對到 HA KNX light 的 `color_address`／`color_state_address`，和開關／狀態同一個 light。
+  - 彩色燈沒有自己的 `亮度`：RGB 執行器的 RGB 組常沒有單獨的 5.001，HA 從顏色推亮度。
+  - DPT 不是 232.600 的 `顏色` 不當顏色。
+  - `MAPPER_REVISION` 20：套用過的 KNX 專案會重新部署一次。
+- 電動窗 `Window`（Contract 3.5.0）、App 0.47.5 起 SI 可以加的百葉 `Blind`、地暖 `Heating` 不用改：照舊是 cover、climate。
+- 測試：`test_contract_colour_light_and_window_map`、`test_a_colour_of_another_datapoint_type_is_not_a_colour`；ETS App 驗收（`contract/e2e/run_acceptance.sh`，9 個範例含新的 `new-loop-types`）在 Home Assistant 2026.9.1 的 KNX schema 上全部通過。
+
 ## 0.1.73
 
 - **新增：系統備份含攝影機設定（不含錄影），換機還原後攝影機不用重新加入。**

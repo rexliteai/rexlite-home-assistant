@@ -1390,6 +1390,70 @@ class KNXProjectMappingTests(unittest.TestCase):
         self.assertNotIn("state_address", result["config"]["light"][0])
         self.assertEqual(result["config"]["binary_sensor"][0]["state_address"], "1/0/2")
 
+    def test_contract_colour_light_and_window_map(self):
+        # REXLiTE ETS App 0.47.5: RgbLight (contract 3.3.1) is a light with an RGB
+        # colour (232.600) and no brightness of its own; Window (3.5.0) a cover.
+        p, table = contract_v1_project(
+            [
+                (
+                    "FT-6",
+                    "1F-客廳-氣氛燈1",
+                    [
+                        ("開關", (1, 1), "SwitchOnOff", False),
+                        ("狀態", (1, 1), "InfoOnOff", True),
+                        ("顏色", (232, 600), "", False),
+                        ("顏色狀態", (232, 600), "", True),
+                        ("相對調光", (3, 7), "DimmingControl", False),
+                    ],
+                ),
+                (
+                    "FT-7",
+                    "1F-客廳-天窗1",
+                    [
+                        ("上下", (1, 8), "MoveUpDown", False),
+                        ("停止/微調", (1, 7), "StopStepUpDown", False),
+                        ("位置", (5, 1), "", False),
+                        ("位置狀態", (5, 1), "CurrentAbsolutePositionBlindsPercentage", True),
+                    ],
+                ),
+            ]
+        )
+        result = mapper.plan_project(p)
+        light = result["config"]["light"][0]
+        self.assertEqual(light["address"], table[("1F-客廳-氣氛燈1", "開關")])
+        self.assertEqual(light["color_address"], table[("1F-客廳-氣氛燈1", "顏色")])
+        self.assertEqual(
+            light["color_state_address"], table[("1F-客廳-氣氛燈1", "顏色狀態")]
+        )
+        self.assertNotIn("brightness_address", light)
+        cover = result["config"]["cover"][0]
+        self.assertEqual(cover["position_address"], table[("1F-客廳-天窗1", "位置")])
+        self.assertEqual(
+            result["skipped"],
+            [
+                {
+                    "address": table[("1F-客廳-氣氛燈1", "相對調光")],
+                    "reason": "function_role_not_exposed",
+                }
+            ],
+        )
+
+    def test_a_colour_of_another_datapoint_type_is_not_a_colour(self):
+        p, table = contract_v1_project(
+            [
+                (
+                    "FT-6",
+                    "1F-客廳-氣氛燈1",
+                    [
+                        ("開關", (1, 1), "SwitchOnOff", False),
+                        ("顏色", (5, 1), "", False),
+                    ],
+                )
+            ]
+        )
+        result = mapper.plan_project(p)
+        self.assertNotIn("color_address", result["config"].get("light", [{}])[0])
+
     def test_contract_v1_home_maps_every_loop_without_unexpected_skips(self):
         p, table = contract_v1_project()
         result = mapper.plan_project(p)
