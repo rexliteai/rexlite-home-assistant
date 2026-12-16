@@ -17,7 +17,7 @@ from typing import Any
 
 MAX_GROUP_ADDRESSES = 65535
 MAX_ENTITIES = 2000
-MAPPER_REVISION = 19
+MAPPER_REVISION = 20
 
 # DPT 5.100 "fan stage": GVS BTPG air-conditioner gateways (REXLiTE ETS App
 # 0.35.0) and the HERA 7TS/3TS screens send 0 for auto and 1..4 for low,
@@ -75,6 +75,9 @@ ROLE_FIELDS = {
     "angle": ("angle_address", {(5, 1)}),
     "colortemperature": ("color_temperature_address", {(7, 600), (5, 1)}),
     "colortemperaturestate": ("color_temperature_state_address", {(7, 600), (5, 1)}),
+    # An RGB colour light (REXLiTE KNX Contract 3.3.1, ETS App 0.47.5): DPT 232.600.
+    "color": ("color_address", {(232, 600)}),
+    "colorstate": ("color_state_address", {(232, 600)}),
     "currentabsolutepositionslatpercentage": ("angle_state_address", {(5, 1)}),
     "temproom": ("temperature_address", {(9, 1)}),
     "temperature": ("temperature_address", {(9, 1)}),
@@ -159,6 +162,8 @@ NAME_ROLES = {
     "停脈衝": "impulsestop",
     "色溫狀態": "colortemperaturestate",
     "色溫": "colortemperature",
+    "顏色狀態": "colorstate",
+    "顏色": "color",
     "葉片角度狀態": "currentabsolutepositionslatpercentage",
     "葉片角度": "angle",
     "運轉模式狀態": "operationmodestate",
@@ -1190,7 +1195,7 @@ class _Planner:
             fields["max_step"] = FAN_MAX_STEP
         elif "address" in fields:
             platform = "light" if kind in LIGHT_TYPES else "switch"
-            dimming = {"brightness_address", "color_temperature_address"}
+            dimming = {"brightness_address", "color_temperature_address", "color_address"}
             if dimming & fields.keys() and platform != "light":
                 platform = None
             if "color_temperature_state_address" in fields:
@@ -1217,6 +1222,8 @@ class _Planner:
                 "color_temperature_address",
                 "color_temperature_state_address",
                 "color_temperature_mode",
+                "color_address",
+                "color_state_address",
             },
             "switch": {"address", "state_address"},
             "fan": {
