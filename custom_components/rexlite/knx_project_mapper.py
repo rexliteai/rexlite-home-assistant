@@ -1195,7 +1195,11 @@ class _Planner:
             fields["max_step"] = FAN_MAX_STEP
         elif "address" in fields:
             platform = "light" if kind in LIGHT_TYPES else "switch"
-            dimming = {"brightness_address", "color_temperature_address", "color_address"}
+            dimming = {
+                "brightness_address",
+                "color_temperature_address",
+                "color_address",
+            }
             if dimming & fields.keys() and platform != "light":
                 platform = None
             if "color_temperature_state_address" in fields:
