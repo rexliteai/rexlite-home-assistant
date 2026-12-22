@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.util
+import os
 import sys
 import types
 import unittest
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 PACKAGE_PATH = Path(__file__).parents[1] / "custom_components" / "rexlite"
 PACKAGE_NAME = "rexlite_runtime_test"
@@ -380,6 +382,55 @@ class _LocalHomeAssistant:
         self.finished.set()
 
 
+class _PausingHomeAssistant(_LocalHomeAssistant):
+    """WebSocket endpoint that reads what it is sent only while allowed to."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reading = asyncio.Event()
+        self.data = bytearray()
+        self.writer: asyncio.StreamWriter | None = None
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self.reading.set()
+        if self.writer is not None:
+            self.writer.transport.abort()
+        await super().__aexit__(*exc_info)
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.writer = writer
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+        with contextlib.suppress(ConnectionError):
+            while await self.reading.wait() and (data := await reader.read(65536)):
+                self.data += data
+                await asyncio.sleep(0.01)
+        writer.close()
+        self.finished.set()
+
+
+class _CrowdedHomeAssistant(_LocalHomeAssistant):
+    """HTTP server that answers nobody until told to."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.arrived = asyncio.Semaphore(0)
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        self.arrived.release()
+        await self.respond.wait()
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        writer.close()
+
+
 class _Response:
     status = 200
     raw_headers = ((b"Content-Type", b"application/json"),)
@@ -562,6 +613,132 @@ class TunnelSelfProtectionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(handler, 5)
 
         self.assertEqual(home_assistant.outcome, ["aborted"])
+
+    async def _open_socket(self, client: Any) -> Any:
+        """Open one WebSocket to Home Assistant through the tunnel."""
+
+        envelope = protocol.parse_envelope(
+            self._message(
+                "stream_open",
+                "socket",
+                method="GET",
+                path="/api/websocket",
+                headers={"Connection": ["Upgrade"], "Upgrade": ["websocket"]},
+            )
+        )
+        await asyncio.wait_for(client._handle_stream_open(envelope), 5)
+        return client._streams["socket"]
+
+    def _data(self, data: bytes) -> str:
+        return self._message("stream_data", "socket", data=protocol.encode_bytes(data))
+
+    async def test_unread_connection_does_not_hold_up_the_home(self) -> None:
+        with mock.patch.object(runtime, "_STREAM_STALL_TIMEOUT", 0.3):
+            async with _PausingHomeAssistant() as home_assistant:
+                client = self._client(home_assistant_url=home_assistant.url)
+                stream = await self._open_socket(client)
+                sent = bytearray()
+                # Every message of the home waits while one is being handled.
+                async with asyncio.timeout(3):
+                    while stream.unread < 3 * 1024 * 1024:
+                        sent += (chunk := os.urandom(65536))
+                        await client._handle_message(self._data(chunk))
+                        # However long ago it was read: there is still room.
+                        stream.last_read_at -= 60
+                        await asyncio.sleep(0)
+                    await client._handle_message(
+                        self._message("stream_close", "socket")
+                    )
+
+                # The viewer left, but what was sent still arrives.
+                home_assistant.reading.set()
+                await asyncio.wait_for(home_assistant.finished.wait(), 10)
+
+        self.assertEqual(client._streams, {})
+        self.assertEqual(home_assistant.data, sent)
+
+    async def test_connection_that_is_never_read_is_given_up(self) -> None:
+        with (
+            mock.patch.object(runtime, "_MAX_STREAM_BACKLOG", 256 * 1024),
+            mock.patch.object(runtime, "_STREAM_STALL_TIMEOUT", 0.2),
+        ):
+            async with _PausingHomeAssistant() as home_assistant:
+                client = self._client(home_assistant_url=home_assistant.url)
+                transport = (await self._open_socket(client)).writer.transport
+                async with asyncio.timeout(5):
+                    while "socket" in client._streams:
+                        await client._handle_message(self._data(bytes(65536)))
+                        await asyncio.sleep(0)
+                    self.assertGreater(transport.get_write_buffer_size(), 0)
+                    await asyncio.gather(
+                        *client._handler_tasks,
+                        *(
+                            task
+                            for task in asyncio.all_tasks()
+                            if task.get_name() == "REXLiTE closing socket"
+                        ),
+                    )
+
+        # Its unread data must not stay in memory either.
+        self.assertEqual(transport.get_write_buffer_size(), 0)
+        self.assertEqual(
+            [(kind, request_id) for kind, request_id, _ in self.sent],
+            [("stream_accept", "socket"), ("stream_close", "socket")],
+        )
+        self.assertIn("TimeoutError", self.sent[-1][2]["error"])
+
+    async def test_slow_connection_is_kept_and_loses_nothing(self) -> None:
+        with (
+            mock.patch.object(runtime, "_MAX_STREAM_BACKLOG", 256 * 1024),
+            mock.patch.object(runtime, "_STREAM_STALL_TIMEOUT", 1.0),
+        ):
+            async with _PausingHomeAssistant() as home_assistant:
+                home_assistant.reading.set()
+                client = self._client(home_assistant_url=home_assistant.url)
+                stream = await self._open_socket(client)
+                sent, peak = bytearray(), 0
+                async with asyncio.timeout(20):
+                    for _ in range(192):
+                        sent += (chunk := os.urandom(65536))
+                        await client._handle_message(self._data(chunk))
+                        peak = max(peak, stream.unread)
+                    self.assertIn("socket", client._streams)
+                    await client._handle_message(
+                        self._message("stream_close", "socket")
+                    )
+                    await home_assistant.finished.wait()
+
+        self.assertGreater(peak, 256 * 1024)
+        self.assertEqual(home_assistant.data, sent)
+
+    async def test_busy_dashboard_is_not_refused(self) -> None:
+        async with _CrowdedHomeAssistant() as home_assistant:
+            client = self._client(home_assistant_url=home_assistant.url)
+            try:
+                async with asyncio.timeout(5):
+                    for index in range(60):
+                        await client._handle_message(
+                            self._message(
+                                "stream_open",
+                                f"r{index}",
+                                method="GET",
+                                path="/api/config",
+                            )
+                        )
+                        await home_assistant.arrived.acquire()
+            finally:
+                home_assistant.respond.set()
+            await asyncio.gather(*client._handler_tasks)
+            await asyncio.gather(*(s.reader_task for s in client._streams.values()))
+
+        self.assertEqual(
+            [
+                payload["status_code"]
+                for kind, _, payload in self.sent
+                if kind == "stream_accept"
+            ],
+            [200] * 60,
+        )
 
     async def test_teardown_lets_a_proxied_request_finish_locally(self) -> None:
         session = _SlowSession()

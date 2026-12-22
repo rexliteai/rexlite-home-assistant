@@ -63,7 +63,12 @@ _HOP_BY_HOP_HEADERS: Final = frozenset(
     }
 )
 _MAX_HEADER_BYTES: Final = 64 * 1024
-_MAX_STREAMS: Final = 32
+_MAX_STREAMS: Final = 128
+# Viewer data Home Assistant has not read yet. One connection may pile up this
+# much before the rest of the home waits for it, and only as long as it read
+# something within the stall timeout.
+_MAX_STREAM_BACKLOG: Final = 4 * 1024 * 1024
+_STREAM_STALL_TIMEOUT: Final = 10.0
 _HTTP_METHOD_PATTERN: Final = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _HTTP_HEADER_PATTERN: Final = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
@@ -81,10 +86,14 @@ class TunnelConfig:
     entry_id: str = ""
     heartbeat_interval: float = 25.0
     request_timeout: float = 60.0
+    connect_timeout: float = 30.0
     reconnect_delay: float = 2.0
-    reconnect_max_delay: float = 60.0
-    max_body_bytes: int = 64 * 1024 * 1024
-    max_message_bytes: int = 16 * 1024 * 1024
+    reconnect_max_delay: float = 10.0
+    # A body travels as base64 inside one message, and a message over the limit
+    # ends the session for the whole home. Both limits match the gateway's
+    # 64 MiB per message.
+    max_body_bytes: int = 47 * 1024 * 1024
+    max_message_bytes: int = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +150,10 @@ class _LocalStream:
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
     reader_task: asyncio.Task[None] | None = None
+    # Viewer data still waiting for Home Assistant after the last write, and
+    # when Home Assistant was last seen reading.
+    unread: int = 0
+    last_read_at: float = 0.0
 
 
 class REXLiTETunnelClient:
@@ -299,15 +312,20 @@ class REXLiTETunnelClient:
             remote_admin_enabled=self._config.remote_admin_enabled,
         )
         headers = {"Authorization": f"Bearer {self._config.auth_token}"}
-        async with self._session.ws_connect(
-            url,
-            headers=headers,
-            heartbeat=30,
-            timeout=aiohttp.ClientWSTimeout(ws_receive=90, ws_close=5),
-            max_msg_size=self._config.max_message_bytes,
-            autoclose=True,
-            autoping=True,
-        ) as ws:
+        async with (
+            asyncio.timeout(self._config.connect_timeout) as connecting,
+            self._session.ws_connect(
+                url,
+                headers=headers,
+                heartbeat=30,
+                timeout=aiohttp.ClientWSTimeout(ws_receive=90, ws_close=5),
+                max_msg_size=self._config.max_message_bytes,
+                autoclose=True,
+                autoping=True,
+            ) as ws,
+        ):
+            # The limit covers getting connected, not the session itself.
+            connecting.reschedule(None)
             self._ws = ws
             self._connected_since = asyncio.get_running_loop().time()
             now = datetime.now(UTC).isoformat(timespec="seconds")
@@ -509,7 +527,7 @@ class REXLiTETunnelClient:
             await self._handle_stream_data(envelope)
             return
         if envelope.message_type == TYPE_STREAM_CLOSE:
-            await self._close_stream(envelope.request_id)
+            self._close_stream(envelope.request_id)
             return
         if envelope.message_type in (
             TYPE_HEARTBEAT_ACK,
@@ -727,7 +745,7 @@ class REXLiTETunnelClient:
             if awaiting_response:
                 self._detach_stream(envelope.request_id)
             else:
-                await self._close_stream(envelope.request_id)
+                self._close_stream(envelope.request_id)
             raise
         except (
             ProtocolError,
@@ -736,7 +754,7 @@ class REXLiTETunnelClient:
             asyncio.IncompleteReadError,
             asyncio.LimitOverrunError,
         ) as err:
-            await self._close_stream(envelope.request_id)
+            self._close_stream(envelope.request_id)
             await self._send(
                 TYPE_STREAM_ACCEPT,
                 envelope.request_id,
@@ -751,17 +769,33 @@ class REXLiTETunnelClient:
             data = decode_bytes(
                 envelope.payload.get("data"), maximum=self._config.max_message_bytes
             )
-            stream.writer.write(data)
-            await asyncio.wait_for(
-                stream.writer.drain(), timeout=self._config.request_timeout
-            )
+            await self._write_local_stream(stream, data)
         except (ProtocolError, ConnectionError, OSError, TimeoutError) as err:
-            await self._close_stream(envelope.request_id)
-            await self._send(
-                TYPE_STREAM_CLOSE,
-                envelope.request_id,
-                {"error": self._safe_error(err)},
+            self._close_stream(envelope.request_id)
+            self._spawn_handler(
+                self._send(
+                    TYPE_STREAM_CLOSE,
+                    envelope.request_id,
+                    {"error": self._safe_error(err)},
+                )
             )
+
+    async def _write_local_stream(self, stream: _LocalStream, data: bytes) -> None:
+        """Pass viewer data on without letting one connection hold up the home.
+
+        The caller receives every message of this home. Data for a connection
+        Home Assistant is not reading waits in that connection's own buffer;
+        only a full buffer makes the caller wait, and a connection that stays
+        full without reading anything is given up.
+        """
+
+        transport = stream.writer.transport
+        if not stream.unread or transport.get_write_buffer_size() < stream.unread:
+            stream.last_read_at = asyncio.get_running_loop().time()
+        stream.writer.write(data)
+        stream.unread = transport.get_write_buffer_size()
+        async with asyncio.timeout_at(stream.last_read_at + _STREAM_STALL_TIMEOUT):
+            await stream.writer.drain()
 
     async def _copy_local_stream(
         self,
@@ -791,7 +825,7 @@ class REXLiTETunnelClient:
         ) as err:
             error = self._safe_error(err)
         finally:
-            await self._close_stream(request_id, cancel_reader=False)
+            self._close_stream(request_id, cancel_reader=False)
             if self._ws is not None and not self._ws.closed:
                 with suppress(ConnectionError, aiohttp.ClientError):
                     await self._send(
@@ -856,13 +890,18 @@ class REXLiTETunnelClient:
         if parsed.scheme == "https":
             ssl_context = ssl.create_default_context()
             server_hostname = parsed.hostname
-        return await asyncio.open_connection(
+        reader, writer = await asyncio.open_connection(
             parsed.hostname,
             port,
             ssl=ssl_context,
             server_hostname=server_hostname,
             limit=_MAX_HEADER_BYTES,
         )
+        # Resume as soon as a full buffer moves, so slow is not taken for stuck.
+        writer.transport.set_write_buffer_limits(
+            high=_MAX_STREAM_BACKLOG, low=_MAX_STREAM_BACKLOG - 64 * 1024
+        )
+        return reader, writer
 
     def _raw_http_request(
         self,
@@ -994,9 +1033,7 @@ class REXLiTETunnelClient:
             async with self._send_lock:
                 await ws.send_str(data)
 
-    async def _close_stream(
-        self, request_id: str, *, cancel_reader: bool = True
-    ) -> None:
+    def _close_stream(self, request_id: str, *, cancel_reader: bool = True) -> None:
         stream = self._streams.pop(request_id, None)
         if stream is None:
             return
@@ -1008,12 +1045,26 @@ class REXLiTETunnelClient:
             and not stream.reader_task.done()
         ):
             stream.reader_task.cancel()
+        unread = stream.writer.transport.get_write_buffer_size()
         stream.writer.close()
-        with suppress(ConnectionError, OSError, TimeoutError):
-            await asyncio.wait_for(
-                stream.writer.wait_closed(),
-                timeout=min(5.0, self._config.request_timeout),
+        if unread:
+            self._spawn_detached(
+                self._release_unread(stream.writer.transport),
+                f"REXLiTE closing {request_id}",
             )
+
+    async def _release_unread(self, transport: asyncio.WriteTransport) -> None:
+        """Let Home Assistant read the rest of a connection that was closed.
+
+        A closing transport keeps its data until it is read, so drop it once
+        Home Assistant stops reading instead of holding it for good.
+        """
+
+        while unread := transport.get_write_buffer_size():
+            await asyncio.sleep(_STREAM_STALL_TIMEOUT)
+            if transport.get_write_buffer_size() == unread:
+                transport.abort()
+                return
 
     def _detach_stream(self, request_id: str) -> None:
         """Let Home Assistant finish a request whose tunnel session ended.
@@ -1045,11 +1096,7 @@ class REXLiTETunnelClient:
             pass
         finally:
             stream.writer.close()
-            with suppress(ConnectionError, OSError, TimeoutError):
-                await asyncio.wait_for(
-                    stream.writer.wait_closed(),
-                    timeout=min(5.0, self._config.request_timeout),
-                )
+            await self._release_unread(stream.writer.transport)
 
     async def _close_all_streams(self) -> None:
         readers = [
@@ -1058,10 +1105,8 @@ class REXLiTETunnelClient:
             if stream.reader_task is not None
             and stream.reader_task is not asyncio.current_task()
         ]
-        await asyncio.gather(
-            *(self._close_stream(request_id) for request_id in list(self._streams)),
-            return_exceptions=True,
-        )
+        for request_id in list(self._streams):
+            self._close_stream(request_id)
         if readers:
             await asyncio.gather(*readers, return_exceptions=True)
 
