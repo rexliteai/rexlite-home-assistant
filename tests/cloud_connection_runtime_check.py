@@ -7,8 +7,10 @@ No production host, credential, or device is contacted.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
+import os
 import sys
 import types
 import unittest
@@ -34,6 +36,8 @@ class CloudSocketTests(unittest.IsolatedAsyncioTestCase):
         self.tasks = []
         self.states = []
         self.changed = asyncio.Event()
+        self.unanswered = 0
+        self.stop_waiting = asyncio.Event()
         self.runner = web.AppRunner(self._app())
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -64,6 +68,10 @@ class CloudSocketTests(unittest.IsolatedAsyncioTestCase):
         return app
 
     async def _gateway(self, request):
+        if self.unanswered:
+            self.unanswered -= 1
+            await self.stop_waiting.wait()
+            return web.Response()
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         index = len(self.sockets)
@@ -102,6 +110,7 @@ class CloudSocketTests(unittest.IsolatedAsyncioTestCase):
         await self._wait(lambda: self.client.state.connected and self.received)
 
     async def asyncTearDown(self) -> None:
+        self.stop_waiting.set()
         try:
             await asyncio.wait_for(self.client.async_stop(), 2)
         finally:
@@ -206,6 +215,16 @@ class CloudSocketTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TimeoutError):
                 await self.client._send("heartbeat")
 
+    async def test_gateway_that_never_answers_is_tried_again(self):
+        self.unanswered = 2
+        self.client._config = replace(self.client._config, connect_timeout=0.1)
+        await self._start()
+        self.assertEqual(self.unanswered, 0)
+        # The limit is for getting connected and must not end the session.
+        await asyncio.sleep(0.3)
+        self.assertTrue(self.client.state.connected)
+        self.assertEqual(len(self.sockets), 1)
+
     async def test_healthy_session_keeps_heartbeats_on_single_connection(self):
         await self._start()
         await self._wait(
@@ -255,8 +274,9 @@ class TunnelCarriedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.session = aiohttp.ClientSession()
         gateway = web.Application()
         gateway.router.add_get("/ws/agent", self._gateway)
-        home_assistant = web.Application()
+        home_assistant = web.Application(client_max_size=64 * 1024 * 1024)
         home_assistant.router.add_post(self.RELOAD_PATH, self._reload_view)
+        home_assistant.router.add_post("/api/upload", self._upload_view)
         home_assistant.router.add_post(
             "/api/services/homeassistant/reload_config_entry", self._reload_view
         )
@@ -337,6 +357,10 @@ class TunnelCarriedLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await self._reload()
         return web.json_response({"require_restart": False})
 
+    async def _upload_view(self, request):
+        body = await request.read()
+        return web.json_response({"sha256": hashlib.sha256(body).hexdigest()})
+
     async def _switch_off_view(self, request):
         self.phase = "restarting"
         await self.clients[-1].async_set_remote_admin(False)
@@ -364,6 +388,34 @@ class TunnelCarriedLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 and self.clients[-1].state.connected
             )
         )
+
+    async def test_largest_upload_arrives_without_ending_the_session(self):
+        # The gateway accepts 32 MiB and forwards it as a single message.
+        body = os.urandom(1024 * 1024) * 32
+        await self.gateways[-1].send_str(
+            protocol.make_envelope(
+                "stream_open",
+                "req-1",
+                {
+                    "method": "POST",
+                    "path": "/api/upload",
+                    "body": protocol.encode_bytes(body),
+                },
+            )
+        )
+        await self._wait(
+            lambda: any(m["type"] == "stream_close" for m in self.received)
+        )
+        reply = b"".join(
+            protocol.decode_bytes(m["payload"]["data"], maximum=1024)
+            for m in self.received
+            if m["type"] == "stream_data"
+        )
+        self.assertEqual(
+            json.loads(reply), {"sha256": hashlib.sha256(body).hexdigest()}
+        )
+        self.assertEqual(len(self.gateways), 1)
+        self.assertTrue(self.clients[-1].state.connected)
 
     async def test_entry_reload_replies_then_reconnects(self):
         await self._forward(self.RELOAD_PATH)
