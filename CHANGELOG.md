@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.76
+
+- **新增：RS-232／RS-485 的擴大機與 HDMI 切換器。** 沒有網路控制的影音設備接上主機後，成為 Home Assistant 的 `media_player`：電源、音量、靜音、輸入（`rexlite/av_serial`，見 [影音設備](docs/av-serial.md)）。
+  - 內建 Onkyo／Integra／Pioneer（ISCP）、Denon／Marantz、YAMAHA（YNCA）與 ATEN VS481B（HDMI 切換器）；Zone 2、Zone 3 各自一個 `media_player`。其他設備填說明書上的指令（文字或 HEX，可帶設備位址與檢查碼），加入時決定是擴大機、電視或投影機。
+  - 介面可選 RS-232 或 RS-485；接在主機的埠、USB 轉接線，或區網的網路序列伺服器都可以。RS-485 是半雙工：等線路安靜才送，忽略自己的回音；自訂指令的設備可以多台共用同一對線。
+  - 設備有回應才會加入；輸入名稱盡量讀設備自己的。只能單向控制的設備標示為「假設狀態」，主機重新啟動後保留上次的開關與輸入。
+  - 已經給 Zigbee、Z-Wave 或其他整合使用的埠不能選。不增加套件需求：用 Home Assistant 自帶的序列元件，有這類設備時才載入。這個功能出錯不影響雲端連線。
+- **新增：投影機，EPSON 優先。** EPSON、BenQ、Optoma，以及任何有 PJLink 的投影機，只要 IP（和投影機的密碼）就能加入，成為 `media_player`：電源、音量、靜音、輸入。
+  - 區網先用品牌自己的協議、再試 PJLink，不必選；RS-232 會自動找投影機選單裡設定的鮑率。輸入名稱盡量讀投影機自己的。
+  - 開機後馬上選輸入，會等暖機完成再切換；散熱中不能開機會直接說明；PJLink 投影機閒置斷線會自動重撥，不顯示離線。
+  - 待加入清單會列出區網上找到的 EPSON 與 PJLink Class 2 投影機，內建 Google TV 或 Google Cast 的也會。
+  - 新的 EPSON 機型要先在投影機的網路選單開啟 PJLink 並設定密碼。
+- **新增：搜尋得到任何品牌的 AirPlay 喇叭。** Bowers & Wilkins、Marshall、JBL、BOSE、Harman Kardon、B&O、Samsung 聲霸等沒有自己整合的喇叭，待加入清單會列出它們，用 Home Assistant 的 Apple TV 整合以 IP 加入（`rexlite/discovery/scan` 的 `candidates`，`handler: "apple_tv"`）。Apple 與 Sonos 的設備、已加入的，以及 Google Cast 找得到的不重複列出。
+- **新增：搜尋得到 Panasonic VIERA 電視。** Home Assistant 有這個整合，但不會自己找，要輸入 IP；現在待加入清單會列出它們（`handler: "panasonic_viera"`）。
+- 待加入的流程多回傳 `context.rexlite_host`（有回應的位址），平台用它自動帶入 IP。
+- 尚未驗證：沒有接過實機的投影機、擴大機、HDMI 切換器或 RS-485 轉接器；指令依各廠公開的協議文件撰寫。VS481B 讀取狀態的回應格式沒有公開的說明，讀不懂時以上次送出的輸入為準。
+- 測試：`test_av_serial.py`（26 項，含兩台設備共用 RS-485、回音、斷線重連）、`test_av_projector.py`（18 項，含密碼、暖機、換協議、鮑率、搜尋）、`test_device_discovery.py`（14 項）；`av_serial_runtime_check.py` 在真的 Home Assistant 載入整個整合，以假的擴大機與假的 EPSON 投影機驗證加入、控制、改名、重新載入與移除。
+
 ## 0.1.75
 
 - **修正：一個檔案、一條連線或太多畫面，就讓整戶斷線。** 一戶的所有要求共用一條雲端通道，以前以下情況會讓整戶打不開：

@@ -12,6 +12,32 @@ addresses are excluded, including disabled entries, to avoid duplicate setup.
 A missing Deco custom integration is reported as requiring installation, not
 silently installed. Discovery never sends a password or changes device settings.
 
+AirPlay speakers of any brand (0.1.76) come from Home Assistant's own mDNS cache
+(`_airplay._tcp`, `_raop._tcp`) with `handler: "apple_tv"`: that integration plays
+to them, but only looks for Apple's devices by itself, so its user step is given
+the address. Apple's and Sonos' own devices, addresses that are set up already or
+have a native flow, and Google Cast speakers are left out.
+
+Panasonic VIERA televisions of before Google TV (0.1.76) announce their remote
+control over SSDP (`urn:panasonic-com:service:p00NetworkControl:1`), but Home
+Assistant's integration for them only takes an address. They are candidates with
+`handler: "panasonic_viera"`, read from Home Assistant's own SSDP cache; the ones
+that are set up already are left out.
+
+Projectors (0.1.76) never announce themselves, so each scan calls them on the
+hub's own networks: EPSON's ESC/VP.net hello (UDP 3629) and the PJLink class 2
+search (UDP 4352, answered within ten seconds, so a slow one is part of the next
+scan). Candidates have `source: "projector"` and `handler: "epson"` or `"pjlink"`;
+they are added with `rexlite/av_serial` (`interface: "lan"`, see
+[av-serial.md](av-serial.md)), not with a Home Assistant flow. PJLink class 1
+projectors and an EPSON without its network standby stay silent and are added by
+their address. Maker and model are only asked of a projector without a password.
+A projector with Google TV or Google Cast built in is listed here as well: only
+this way reaches its lamp and its inputs.
+
+`context.rexlite_host` (0.1.76) of a flow is the address that answered, so that a
+form can fill it in.
+
 The operations pending-device view scans on entry and every 30 seconds while
 visible; its search button runs immediately. It requires the matching backend
 `POST /ha/discovery-scan?hubId=...` and frontend release. HA 0.1.18 alone does not

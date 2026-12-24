@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from datetime import UTC, datetime
 from ipaddress import ip_address
+from itertools import chain
 from time import monotonic
 from urllib.parse import urlsplit
+
+_LOGGER = logging.getLogger(__name__)
 
 DATA_KEY = "rexlite_device_discovery"
 ROUTER_SEARCH_TYPES = (
@@ -15,6 +19,15 @@ ROUTER_SEARCH_TYPES = (
     "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
 )
 CALLBACK_SETUP_TIMEOUT = 2
+# What Home Assistant's panasonic_viera integration talks to.
+VIERA_TYPE = "urn:panasonic-com:service:p00NetworkControl:1"
+AIRPLAY_TYPES = ("_airplay._tcp.local.", "_raop._tcp.local.")
+CAST_TYPE = "_googlecast._tcp.local."
+# Home Assistant finds Apple's own devices, and Sonos has an integration.
+_APPLE_MODEL = re.compile(
+    r"apple ?tv|audioaccessory|airport|iphone|ipad|ipod|i?mac[a-z]*\d", re.IGNORECASE
+)
+_OTHER_WAY = frozenset(("apple", "apple inc.", "sonos"))
 
 
 def _component(name: str):
@@ -65,6 +78,88 @@ def deco_candidate(info, configured_hosts: set[str]) -> dict | None:
         "name": f"TP-Link Deco {model}".strip(),
         "host": host,
         "source": "ssdp",
+    }
+
+
+def airplay_candidate(info) -> dict | None:
+    """A speaker of any brand that plays through AirPlay.
+
+    Bowers & Wilkins, Marshall, JBL, Bose, Samsung soundbars and the like have no
+    integration of their own. Home Assistant's Apple TV integration plays to them
+    but only looks for Apple's devices by itself; it takes the address by hand.
+    """
+
+    def text(*names: str) -> str:
+        found = (str(properties.get(name) or "").strip() for name in names)
+        return next(filter(None, found), "")[:100]
+
+    properties = info.decoded_properties
+    model, maker = text("model", "am"), text("manufacturer")
+    if _APPLE_MODEL.match(model) or maker.lower() in _OTHER_WAY:
+        return None
+    host = next(
+        (value for value in info.parsed_addresses() if local_origin(f"http://{value}")),
+        "",
+    )
+    if not host or not info.port:
+        return None
+    # "AABBCCDDEEFF@Living Room._raop._tcp.local." names the speaker after the @.
+    name = info.name.removesuffix(f".{info.type}").split("@", 1)[-1][:160]
+    return {
+        "id": f"apple_tv:{host}",
+        "handler": "apple_tv",
+        "name": name or model or host,
+        "host": host,
+        "port": info.port,
+        "manufacturer": maker,
+        "model": model,
+        "source": "zeroconf",
+        "installed": True,
+    }
+
+
+def viera_candidate(info) -> dict | None:
+    """A Panasonic VIERA television of before Google TV.
+
+    Home Assistant controls them but does not look for them, though they announce
+    their remote control like any other UPnP device.
+    """
+
+    origin = local_origin(info.ssdp_location or "")
+    if not origin:
+        return None
+    url, data = urlsplit(origin), info.upnp
+    name = str(data.get("friendlyName") or "").replace("_", " ").strip()[:160]
+    model = str(data.get("modelNumber") or "").strip()[:100]
+    return {
+        "id": f"panasonic_viera:{url.hostname}",
+        "handler": "panasonic_viera",
+        "name": name or model or "Panasonic VIERA",
+        "host": url.hostname,
+        "port": url.port or 80,
+        "manufacturer": "Panasonic",
+        "model": model,
+        "source": "ssdp",
+        "installed": True,
+    }
+
+
+def known_hosts(entries, flows: list[dict]) -> set[str]:
+    """Addresses that are set up already, or that offer a better way to add."""
+
+    settings = [{**entry.data, **entry.options} for entry in entries]
+    # Its HomeKit side only shows a speaker, so AirPlay is still offered.
+    settings += [
+        flow.get("context", {})
+        for flow in flows
+        if flow.get("handler") != "homekit_controller"
+    ]
+    keys = ("host", "address", "ip_address", "rexlite_host")
+    return {
+        urlsplit(value).hostname or value if "://" in value else value
+        for item in settings
+        for key in keys
+        if isinstance(value := item.get(key), str)
     }
 
 
@@ -143,6 +238,7 @@ async def online_discovery_flows(hass) -> list[dict]:
                         "context": {
                             **flow.get("context", {}),
                             "rexlite_online": True,
+                            "rexlite_host": endpoint[0],
                             "rexlite_seen_at": datetime.now(UTC).isoformat(),
                         },
                     }
@@ -164,6 +260,7 @@ class DeviceDiscovery:
         self.lock = asyncio.Lock()
         self.result = None
         self.finished = 0.0
+        self.projectors = None
 
     async def scan(self):
         async with self.lock:
@@ -172,6 +269,67 @@ class DeviceDiscovery:
             result = await self._scan()
             self.result, self.finished = result, monotonic()
             return result
+
+    async def _airplay_speakers(self, flows: list[dict]) -> list[dict]:
+        """Speakers only AirPlay reaches, once each and only while they answer."""
+        from .homekit_accessories import cached_services
+
+        zeroconf = _component("zeroconf")
+        aiozc = await zeroconf.async_get_async_instance(self.hass)
+        skip = known_hosts(self.hass.config_entries.async_entries(), flows)
+        # Google Cast adds every Cast speaker of the home by itself.
+        for info, _seen in cached_services(aiozc, CAST_TYPE):
+            skip.update(info.parsed_addresses())
+        found = {}
+        for service_type in AIRPLAY_TYPES:
+            for info, _seen in cached_services(aiozc, service_type):
+                candidate = airplay_candidate(info)
+                if candidate and candidate["host"] not in skip:
+                    found.setdefault(candidate["id"], candidate)
+        return await self._answering(found)
+
+    @staticmethod
+    async def _answering(found: dict[str, dict]) -> list[dict]:
+        rows = list(found.values())[:32]
+        online = await asyncio.gather(
+            *(endpoint_online(item["host"], item["port"]) for item in rows)
+        )
+        return [item for item, here in zip(rows, online, strict=True) if here]
+
+    async def _viera_televisions(self) -> list[dict]:
+        ssdp = _component("ssdp")
+        # Its Google TV or DLNA side is no better way: it is offered next to them.
+        skip = known_hosts(self.hass.config_entries.async_entries(), [])
+        # Home Assistant asks a television it has not read yet to describe itself.
+        async with asyncio.timeout(3):
+            known = await ssdp.async_get_discovery_info_by_st(self.hass, VIERA_TYPE)
+        found = {}
+        for info in known:
+            candidate = viera_candidate(info)
+            if candidate and candidate["host"] not in skip:
+                found.setdefault(candidate["id"], candidate)
+        return await self._answering(found)
+
+    async def _call_projectors(self) -> None:
+        """No projector says by itself that it is there; they have to be called."""
+        from .av_projector import ProjectorSearch
+
+        if self.projectors is None:
+            self.projectors = ProjectorSearch(endpoint_online)
+        network = _component("network")
+        targets = await network.async_get_ipv4_broadcast_addresses(self.hass)
+        await self.projectors.call([str(target) for target in targets])
+
+    async def _found_projectors(self) -> list[dict]:
+        from .av_serial import DATA_KEY
+
+        if self.projectors is None:
+            return []
+        # One with Google TV or Cast built in still has a lamp and inputs of its own.
+        skip = known_hosts(self.hass.config_entries.async_entries(), [])
+        if manager := self.hass.data.get(DATA_KEY):
+            skip |= manager.hosts()
+        return await self.projectors.found(skip)
 
     async def _scan(self):
         ssdp, zeroconf = _component("ssdp"), _component("zeroconf")
@@ -197,6 +355,10 @@ class DeviceDiscovery:
                 if candidate:
                     candidates[candidate["id"]] = candidate
 
+        try:
+            await self._call_projectors()
+        except Exception:  # noqa: BLE001 - only this list is missing then
+            _LOGGER.debug("Projectors could not be called", exc_info=True)
         cancels, browser = [], None
         try:
             async with asyncio.timeout(15):
@@ -248,11 +410,24 @@ class DeviceDiscovery:
             for candidate in candidates.values():
                 candidate["installed"] = installed
         flows = await online_discovery_flows(self.hass)
+
+        async def listed(what, search):
+            try:
+                return await search
+            except Exception:  # noqa: BLE001 - only this list is missing then
+                _LOGGER.debug("%s could not be listed", what, exc_info=True)
+                return []
+
+        others = await asyncio.gather(
+            listed("AirPlay speakers", self._airplay_speakers(flows)),
+            listed("VIERA televisions", self._viera_televisions()),
+            listed("Projectors", self._found_projectors()),
+        )
         return {
             "flows": flows,
             "candidates": [
                 {**c, "online": True, "seenAt": datetime.now(UTC).isoformat()}
-                for c in candidates.values()
+                for c in chain(candidates.values(), *others)
             ],
             "warnings": warnings,
             "scannedAt": datetime.now(UTC).isoformat(),

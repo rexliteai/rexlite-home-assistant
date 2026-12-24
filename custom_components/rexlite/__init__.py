@@ -83,6 +83,11 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
         register_tapo_ir(hass)
 
+    def av_serial() -> None:
+        from .av_serial import register_av_serial
+
+        register_av_serial(hass)
+
     def node_red_bridge() -> None:
         from .node_red_bridge import register_node_red_bridge
 
@@ -140,6 +145,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         ("the Thread border router list", thread_border_routers),
         ("the HomeKit accessory list", homekit_accessories),
         ("the Tapo IR remotes", tapo_ir),
+        ("RS-232 / RS-485 audio", av_serial),
         ("the Node-RED bridge", node_red_bridge),
         ("camera management", cameras),
         ("the HACS binding", hacs_bind),
@@ -200,10 +206,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: REXLiTEConfigEntry) -> b
     entry.async_on_unload(entry.async_on_state_change(notify_backup_agents))
     await coordinator.async_start()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    async def serial_devices() -> None:
+        from .av_serial import async_start_devices
+
+        await async_start_devices(hass, entry)
+
+    # After the tunnel, and on its own: an amplifier never holds it back.
+    await _async_optional("the RS-232 / RS-485 devices", serial_devices)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: REXLiTEConfigEntry) -> bool:
     """Unload a REXLiTE config entry without leaking background tasks."""
 
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    async def serial_devices() -> bool:
+        from .av_serial import async_stop_devices
+
+        return await async_stop_devices(hass, entry)
+
+    stopped = await _async_optional(
+        "closing the RS-232 / RS-485 devices", serial_devices
+    )
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    return unloaded and stopped is not False
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: REXLiTEConfigEntry, device_entry: Any
+) -> bool:
+    """An amplifier added on RS-232 / RS-485 can be removed; the hub cannot."""
+
+    from .av_serial import async_remove_device
+
+    return await async_remove_device(hass, device_entry)
