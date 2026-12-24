@@ -55,7 +55,8 @@ jobs:
           root = pathlib.Path(homeassistant.__file__).parent
           requirements = [
               requirement
-              for domain in ("knx", "frontend", "ssdp", "zeroconf", "tplink", "usb")
+              # hassio: Home Assistant 2026.4.0 imports it at startup without declaring it.
+              for domain in ("knx", "frontend", "ssdp", "zeroconf", "tplink", "usb", "hassio")
               for requirement in json.loads(
                   (root / "components" / domain / "manifest.json").read_text()
               ).get("requirements", [])
